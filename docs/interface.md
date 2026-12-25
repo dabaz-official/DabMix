@@ -3,9 +3,10 @@
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
 > analysis), and Milestone 3 (AutoMix planning and frame-scheduled player
 > integration) are implemented against DabPlayer
-> `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. Beat matching, EQ/filter
-> sweeps, and smart DSP transitions remain future work. The project contract
-> in [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
+> `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. The Milestone 4 beat-matched
+> transition contract is drafted in §13 (proposed, not implemented; requires a
+> DabPlayer per-deck rate capability). The project contract in
+> [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
 > public behavior and limits of the current implementation.
 
 ## 1. Scope and boundary
@@ -617,12 +618,19 @@ public struct AutoMixPlanner: Sendable {
 
 ## 10. Later milestones (not implemented)
 
-- **Beat matching, EQ/filter sweeps, smart transitions:** out of scope for
-  Milestone 3; any DSP/render-path work requires its own contract and
-  validation.
+- **Milestone 4 beat-matched transitions:** §13 defines the proposed
+  beat-matched equal-power crossfade contract. It is not implemented: it
+  requires an additive DabPlayer public per-deck pitch-preserving playback-rate
+  capability (new pin bump) before planning types or player plan application
+  can be added. Verification of rates/timing must use manual rendering and
+  preserve all existing AutoMix/configured fallbacks.
+- **EQ/filter sweeps and smart DSP:** deferred to a separate Milestone 4B
+  contract after 4A; any DSP/render-path work requires its own contract,
+  DabPlayer public seams, and validation.
 - **Incoming start-offset or beat-phase planning:** current AutoMix plans only
   the outgoing start and continuous duration; the incoming entry always starts
-  at frame 0.
+  at frame 0. Milestone 4A keeps incoming starts at frame 0 and phase-aligns
+  through the rate/beat-pair geometry.
 - **Automatic analysis from DabPlayer playback/streams:** would require a
   public PCM/chunk source decision; current analysis takes host-supplied
   `AnalysisAudio`.
@@ -635,7 +643,9 @@ public struct AutoMixPlanner: Sendable {
 - Additive API whose defaults preserve existing behavior is a minor change;
   fixes that do not alter the contract are patches. Milestone 2 analysis moved
   `DabMix.version` to `0.2.0`; Milestone 3 AutoMix planning and plan
-  application move it to `0.3.0`.
+  application moved it to `0.3.0`. Milestone 4 implementation is expected to
+  be an additive minor (`0.4.0`) once the DabPlayer rate capability pin and
+  contract are implemented.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
@@ -709,3 +719,240 @@ public struct AutoMixPlanner: Sendable {
   fallback, or already-started plans use the player's configured crossfade
   semantics. Analysis/planning still do not run automatically from
   `DabPlayer` playback/streams.
+- **Milestone 4 contract status:** §13 is proposed and not implemented; no
+  beat-match types are compiled, `DabMixPlayer` has no beat-match plan API,
+  and DabPlayer `56a78c0...` has no public per-deck pitch-preserving
+  playback-rate capability. An ADR 0004 and DabPlayer additive public seam
+  with manual-rendering validation must land before 4A implementation; no
+  beat matching, tempo sync, EQ/filter sweeps, or smart DSP is available in
+  `0.3.0`.
+
+## 13. Milestone 4 — Beat-matched transitions contract (proposed, not implemented)
+
+This section defines the next milestone's contract. The types and methods
+below are proposed public API and are **not compiled yet**; no beat matching,
+tempo sync, or smart DSP is implemented in `0.3.0`.
+
+Milestone 4A covers a beat-matched equal-power crossfade during the overlap.
+EQ/filter sweeps, key shifting, outgoing-deck tempo changes, rate ramps, and
+incoming start-offset skipping are explicitly out of scope for 4A. EQ/filter
+sweeps and other smart DSP require a separate Milestone 4B contract.
+
+### 13.1 DabPlayer capability prerequisite
+
+Beat matching cannot be implemented with DabPlayer
+`56a78c0ef3cb9c682639ae0ac74b77296f0e0db1` alone: `DabMixer`/`DabDeck`
+currently expose shared output, frame-aligned starts, gain/envelopes, and
+decks clocks, but no per-deck pitch-preserving time-stretch/playback-rate
+control or per-deck effect chain. DabMix must not edit DabPlayer or rely on
+its internals.
+
+Before 4A implementation, DabPlayer needs an additive public multi-deck
+capability (spelling to be decided in its own ADR/pin bump), with at least:
+
+- independent per-deck pitch-preserving playback rate (time stretch; tempo
+  changes, pitch stays at the source pitch) on the shared `DabMixer`, default
+  `1.0`, supporting at least `0.5...2.0` (DabMix's default beat-match demand is
+  much smaller: `1 ± 0.08`);
+- frame-accurate rate application relative to the shared bus frame timeline,
+  usable before a scheduled `start(atBusFrame:)` and changeable at a scheduled
+  transition end frame;
+- no locks, allocation, Swift concurrency hops, or main-thread timers in the
+  render path; rate changes must be sample-continuous and click-free under the
+  documented mechanism;
+- deck position/clock/progress and natural-end timing remain consistent with
+  the effective playback rate, and behavior is covered by DabPlayer manual
+  rendering sample-accuracy tests (rate ratio, phase, end timing, restore to
+  `1.0`) plus the usual hardware validation policy.
+
+An illustrative public shape (not final DabPlayer spelling):
+
+```swift
+// Proposed DabPlayer per-deck capability, not implemented:
+// public var playbackRate: Float { get set } // default 1.0, >= 0.5...2.0
+```
+
+When this capability lands, DabPlayer's pin is bumped in the same DabMix
+commit that adopts it, per the project pin rule.
+
+### 13.2 Planned public API
+
+```swift
+public struct BeatMatchConfiguration: Sendable, Equatable {
+    public static let defaultMaximumTempoAdjustment = 0.08
+
+    public var maximumTempoAdjustment: Double // clamped 0...0.5; non-finite -> 0
+    public var fallback: AutoMixConfiguration
+
+    public init(
+        maximumTempoAdjustment: Double = BeatMatchConfiguration.defaultMaximumTempoAdjustment,
+        fallback: AutoMixConfiguration = AutoMixConfiguration()
+    )
+}
+
+public enum BeatMatchStrategy: String, Codable, Sendable, Equatable {
+    case beatMatchedCrossfade
+    case fallback
+}
+
+public enum BeatMatchFallbackReason: String, Codable, Sendable, Equatable {
+    case autoMixFallback
+    case invalidTempo
+    case tempoAdjustmentOutOfRange
+    case unsupportedIncomingDuration
+    case noAlignedBeatPair
+    case insufficientIncomingDuration
+}
+
+public struct BeatMatchPlanningInput: Sendable, Equatable {
+    public var outgoingAnalysis: TrackAnalysis?
+    public var incomingAnalysis: TrackAnalysis?
+    public var outgoingDuration: TimeInterval
+    /// Incoming media duration in seconds; nil/unknown/non-positive means
+    /// beat matching cannot verify material coverage and falls back.
+    public var incomingDuration: TimeInterval?
+    public var currentTime: TimeInterval
+    public var configuredCrossfadeSeconds: Int
+
+    public init(
+        outgoingAnalysis: TrackAnalysis? = nil,
+        incomingAnalysis: TrackAnalysis? = nil,
+        outgoingDuration: TimeInterval,
+        incomingDuration: TimeInterval? = nil,
+        currentTime: TimeInterval = 0,
+        configuredCrossfadeSeconds: Int = DabMixConfiguration.defaultCrossfadeSeconds
+    )
+}
+
+public struct BeatMatchPlan: Sendable, Equatable {
+    public let strategy: BeatMatchStrategy
+    /// Outgoing deck rate; `1.0` for an accepted plan, nil on fallback.
+    public let outgoingPlaybackRate: Double?
+    /// Incoming deck rate; `outgoingBPM / incomingBPM`, nil on fallback.
+    public let incomingPlaybackRate: Double?
+    /// Outgoing-track start time in seconds; nil on fallback.
+    public let startTime: TimeInterval?
+    /// Effective overlap duration in seconds; nil on fallback.
+    public let duration: TimeInterval?
+    /// Accepted plan: fallback AutoMix plan's confidence; fallback: `0`.
+    public let confidence: Double
+    public let fallbackReason: BeatMatchFallbackReason?
+    /// Always present: the AutoMix plan for the same inputs, used on
+    /// beat-match fallback or if the player cannot apply rate scheduling.
+    public let fallbackPlan: AutoMixPlan
+}
+
+public struct BeatMatchPlanner: Sendable {
+    public init(configuration: BeatMatchConfiguration = BeatMatchConfiguration())
+    public func plan(_ input: BeatMatchPlanningInput) -> BeatMatchPlan
+}
+```
+
+### 13.3 Planning rules
+
+- `BeatMatchPlanner` is pure, synchronous, and deterministic. It does not
+  decode audio, call `TrackAnalyzer`, access caches, run on the render path, or
+  call a service.
+- Always compute `fallbackPlan` first using `AutoMixPlanner` with
+  `configuration.fallback` over the same outgoing/incoming analyses,
+  outgoingDuration, currentTime, and configuredCrossfadeSeconds.
+- `maximumTempoAdjustment` is clamped to `0...0.5`; non-finite input becomes
+  `0`. The allowed incoming rate window is
+  `[1 - maximumTempoAdjustment, 1 + maximumTempoAdjustment]`.
+- **Fallback priority** (first matching rule wins; fallback plans have
+  `strategy == .fallback`, nil rates/start/duration, `confidence == 0`, and
+  the computed `fallbackPlan`):
+  1. `fallbackPlan.strategy != .beatAlignedCrossfade` →
+     `.autoMixFallback` (inspect `fallbackPlan.fallbackReason` for the
+     underlying AutoMix reason; it may be configured-crossfade fallback);
+  2. either tempo `bpm` is non-finite or `<= 0` → `.invalidTempo`;
+  3. `incomingRate = outgoingBPM / incomingBPM` is non-finite or outside the
+     allowed rate window → `.tempoAdjustmentOutOfRange`;
+  4. `incomingDuration` is nil, non-finite, or non-positive →
+     `.unsupportedIncomingDuration`;
+  5. no geometric beat pair qualifies → `.noAlignedBeatPair`;
+  6. beat pairs qualify geometrically but none satisfies the incoming media
+     coverage rule below → `.insufficientIncomingDuration`.
+- **Tempo relationship:** the outgoing deck is anchored at its native tempo
+  (`outgoingPlaybackRate == 1.0`); the incoming deck is time-stretched by
+  `incomingPlaybackRate = outgoingBPM / incomingBPM`. The outgoing track is
+  never retimed in Milestone 4A. Equal-power gain curves are unchanged.
+- **Beat pair geometry:** a geometric candidate pair of finite outgoing beat
+  `b_out` and incoming beat `b_in` must satisfy:
+  - `0 <= b_out < outgoingDuration` and `b_in >= 0`;
+  - `startTime = b_out - b_in / incomingPlaybackRate`;
+  - `startTime >= max(0, currentTime)`;
+  - `duration = outgoingDuration - startTime` inside `1...12` seconds.
+  These constraints mean that when the incoming deck starts at frame 0 at
+  `startTime`, its beat `b_in` occurs after `b_in / incomingPlaybackRate`
+  output seconds, exactly at outgoing timeline `b_out`; during the overlap
+  both decks' beat spacing is equal because the incoming rate is matched to
+  the outgoing tempo. No incoming media offset is skipped in 4A.
+- **Incoming coverage:** a geometric candidate is coverage-eligible only when
+  `incomingPlaybackRate * duration <= incomingDuration` (the incoming deck
+  starts at media frame 0 and must not run out before the fade ends).
+- **Candidate selection:** if the geometric candidate set is empty, fall back
+  with `.noAlignedBeatPair`; if it is non-empty but no candidate is
+  coverage-eligible, fall back with `.insufficientIncomingDuration`.
+  Otherwise, among coverage-eligible candidates choose the pair minimizing
+  `abs(startTime - desiredStart)`, where `desiredStart` is the accepted
+  `fallbackPlan.startTime` (the beat-aligned AutoMix start), or
+  `outgoingDuration - Double(clampedConfiguredCrossfadeSeconds)` if absent.
+  Ties choose the later `startTime`, then larger `b_out`, then larger `b_in`.
+- **Accepted plan:** `strategy == .beatMatchedCrossfade`,
+  `outgoingPlaybackRate == 1.0`,
+  `incomingPlaybackRate == outgoingBPM / incomingBPM`, `startTime`/`duration`
+  from the selected pair, `confidence == fallbackPlan.confidence`,
+  `fallbackReason == nil`, and `fallbackPlan` is the accepted beat-aligned
+  AutoMix plan for the same inputs.
+- **Beat-match fallback:** any rule above yields `.fallback` with
+  `fallbackPlan` (which may still be an accepted AutoMix `.beatAlignedCrossfade`
+  plan) and the first `fallbackReason`. The layered fallback is:
+  beat-matched crossfade → AutoMix beat-aligned crossfade → configured
+  crossfade (with existing short/unknown/failed rules).
+
+### 13.4 Planned player application (future Milestone 4 implementation)
+
+- Add an additive overload (proposed):
+  `replaceUpcoming(_ entries: [AudioEntry], beatMatchPlan: BeatMatchPlan)`
+  with no default argument (one-argument calls keep resolving to the existing
+  `replaceUpcoming(_:)` / `autoMixPlan:` API). Entry/plan pairing remains the
+  host's responsibility, as with AutoMix plans.
+- A `.beatMatchedCrossfade` plan is applied only if the shared mixer exposes
+  the required per-deck rate capability and the active/incoming frame timeline
+  validates the same way as AutoMix plan application:
+  - provenance from `fallbackPlan` matches `TrackAnalysisAlgorithm.version`;
+  - `outgoingPlaybackRate == 1.0`;
+  - `incomingPlaybackRate` is finite and in the DabPlayer capability range;
+  - `startTime`/`duration` are finite and in bounds, their rounded end frame
+    matches the active track's rounded duration within one frame, and the
+    start frame has not passed;
+  - the incoming deck's actual known duration covers
+    `incomingPlaybackRate * duration` (within one frame), and the incoming
+    deck is ready before the scheduled start.
+- On a valid plan, incoming playback starts with `incomingPlaybackRate` at
+  the frame-scheduled transition start; outgoing rate stays `1.0`; the
+  existing equal-power start/envelopes, single logical session, transition
+  events, and bus-frame scheduling are unchanged. At the transition end
+  frame, the incoming deck returns to native rate `1.0` using the frame-safe
+  DabPlayer rate update.
+- If `strategy == .fallback`, the plan is invalid/unsupported, the rate
+  capability is absent, or the active/incoming timeline does not fit, apply
+  `fallbackPlan` through the existing AutoMix plan path (`beatAlignedCrossfade`
+  or configured fallback). Beat matching is never required for playback.
+- Plans are consumed/cleared with the same lifecycle as AutoMix plans; no
+  planning, analysis, locks, allocations, or actor hops enter the render
+  callback or tick task.
+- Duration semantics remain explicit: configured fallback keeps whole seconds
+  `1...12`; accepted AutoMix/beat-matched plans may use continuous seconds in
+  `1...12`.
+
+### 13.5 Deferred to Milestone 4B / revisit
+
+- EQ/filter sweeps, per-deck effect chains, key shift, outgoing-deck tempo
+  changes, gradual rate ramps after transition end, and incoming start-offset
+  selection are not part of 4A; they require a separate contract/ADR and
+  additive DabPlayer public seams.
+- Revisit if hosts require rate smoothing rather than the frame-accurate
+  restore to `1.0` at transition end, or if incoming intro skipping is needed
+  to align first beats on tracks with leading silence.

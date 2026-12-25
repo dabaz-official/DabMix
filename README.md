@@ -5,9 +5,11 @@ for transitions between tracks on iOS and macOS.
 
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
 > analysis with a versioned local cache), and Milestone 3 (AutoMix planning
-> with frame-scheduled player integration) are implemented. Beat matching and
-> smart DSP transitions remain future work. See
-> [`docs/interface.md`](docs/interface.md) for the public contract.
+> with frame-scheduled player integration) are implemented. The Milestone 4
+> beat-matched transition contract is drafted in [`docs/interface.md`](docs/interface.md)
+> §13 (proposed, not implemented; requires a DabPlayer per-deck rate
+> capability). See [`docs/interface.md`](docs/interface.md) for the public
+> contract.
 
 ## Scope
 
