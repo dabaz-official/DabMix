@@ -1,0 +1,152 @@
+import DabPlayer
+import Foundation
+
+/// The deck surface DabMix needs. Production wraps a `DabDeck` from one shared
+/// `DabMixer`; tests substitute a deterministic fake.
+@MainActor
+protocol DabMixDeck: AnyObject {
+    var delegate: (any DabMixDeckDelegate)? { get set }
+    var state: DeckState { get }
+    var currentEntry: AudioEntry? { get }
+    var currentTime: TimeInterval { get }
+    var renderedFrame: Int64 { get }
+    var duration: TimeInterval { get }
+    var bufferedTime: TimeInterval? { get }
+    var isSeekable: Bool { get }
+    var gain: Float { get set }
+
+    func prepare(_ entry: AudioEntry)
+    func play(_ entry: AudioEntry, from time: TimeInterval)
+    func start(atBusFrame frame: Int64)
+    func resume()
+    func pause()
+    func stop()
+    func unload()
+    func seek(to time: TimeInterval)
+    func setGainEnvelope(_ envelope: DeckGainEnvelope?)
+    func clock() -> PlayerClock?
+}
+
+@MainActor
+protocol DabMixDeckDelegate: AnyObject {
+    func deck(_ deck: any DabMixDeck, didEmit event: DeckEvent)
+}
+
+/// Shared mixer/bus surface, satisfied by `DabMixerBus` in production and by a
+/// deterministic fake in tests.
+@MainActor
+protocol DabMixBus: AnyObject {
+    var volume: Float { get set }
+    var renderedFrames: Int64 { get }
+    var sampleRate: Double { get }
+    func makeDeck(id: String) -> (any DabMixDeck)?
+}
+
+/// Production bus: one `DabMixer` and its shared output mix graph.
+@MainActor
+final class DabMixerBus: DabMixBus, DabMixerDelegate {
+    let mixer: DabMixer
+    private var adapters: [String: DabMixerDeck] = [:]
+
+    init(
+        configuration: DabPlayerConfiguration,
+        renderingMode: DabMixerRenderingMode = .realtime,
+        declickFrameCount: Int = 64
+    ) {
+        let mixer = DabMixer(
+            configuration: configuration,
+            renderingMode: renderingMode,
+            maximumDeckCount: 2,
+            declickFrameCount: declickFrameCount
+        )
+        self.mixer = mixer
+        mixer.delegate = self
+    }
+
+    var volume: Float {
+        get { mixer.volume }
+        set { mixer.volume = newValue }
+    }
+
+    var renderedFrames: Int64 { mixer.renderedFrames }
+    var sampleRate: Double { mixer.sampleRate }
+
+    func makeDeck(id: String) -> (any DabMixDeck)? {
+        guard let deck = mixer.makeDeck(id: DeckID(id)) else { return nil }
+        let adapter = DabMixerDeck(deck: deck)
+        adapters[id] = adapter
+        return adapter
+    }
+
+    func dabMixer(_ mixer: DabMixer, deckID: DeckID, didEmit event: DeckEvent) {
+        adapters[deckID.rawValue]?.forward(event)
+    }
+}
+
+/// Adapts one public `DabDeck` to DabMix's internal deck protocol.
+@MainActor
+final class DabMixerDeck: DabMixDeck {
+    private let deck: DabDeck
+    weak var delegate: (any DabMixDeckDelegate)?
+
+    init(deck: DabDeck) {
+        self.deck = deck
+    }
+
+    func forward(_ event: DeckEvent) {
+        delegate?.deck(self, didEmit: event)
+    }
+
+    var state: DeckState { deck.state }
+    var currentEntry: AudioEntry? { deck.currentEntry }
+    var currentTime: TimeInterval { deck.currentTime }
+    var renderedFrame: Int64 { deck.renderedFrame }
+    var duration: TimeInterval { deck.duration }
+    var bufferedTime: TimeInterval? { deck.bufferedTime }
+    var isSeekable: Bool { deck.isSeekable }
+
+    var gain: Float {
+        get { deck.gain }
+        set { deck.gain = newValue }
+    }
+
+    func prepare(_ entry: AudioEntry) {
+        deck.prepare(entry)
+    }
+
+    func play(_ entry: AudioEntry, from time: TimeInterval) {
+        deck.play(entry, from: time)
+    }
+
+    func start(atBusFrame frame: Int64) {
+        deck.start(atBusFrame: frame)
+    }
+
+    func resume() {
+        deck.resume()
+    }
+
+    func pause() {
+        deck.pause()
+    }
+
+    func stop() {
+        deck.stop()
+    }
+
+    func unload() {
+        deck.unload()
+    }
+
+    func seek(to time: TimeInterval) {
+        deck.seek(to: time)
+    }
+
+    func setGainEnvelope(_ envelope: DeckGainEnvelope?) {
+        deck.setGainEnvelope(envelope)
+    }
+
+    func clock() -> PlayerClock? {
+        deck.clock()
+    }
+}

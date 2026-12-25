@@ -1,8 +1,10 @@
 import Foundation
 
-/// DabMix provides dual-deck transitions, track analysis, and AutoMix on top of
-/// DabPlayer. This initial scaffold reserves the module while the crossfade
-/// engine is built; do not add host UI or queue policy here.
+/// Package-level metadata for DabMix.
+///
+/// Dual-deck crossfade playback is provided by ``DabMixPlayer``; track
+/// analysis and AutoMix planning are later milestones. Host queue policy,
+/// catalog access, persistence, lyrics, and UI stay outside this package.
 public enum DabMix {
     /// Semantic version of the package's current contract.
     public static let version = "0.1.0"

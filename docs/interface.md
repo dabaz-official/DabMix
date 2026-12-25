@@ -1,0 +1,341 @@
+# DabMix Interface Contract
+
+> **Status:** Milestone 1 (dual-deck crossfade) is implemented against
+> DabPlayer `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. Track analysis and
+> AutoMix planning are not implemented yet. The project contract in
+> [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
+> public behavior and limits of the current implementation.
+
+## 1. Scope and boundary
+
+```text
+DabMusic -> DabMix -> DabPlayer
+```
+
+DabMix owns:
+
+- dual-deck scheduling and preloading the upcoming entry on an inactive deck
+- crossfade timing, curves, frame-accurate handoff, and transition events
+- one logical playback session for the host while two decks sound
+- track analysis and AutoMix planning in later milestones
+
+DabMix does not own:
+
+- decoding, streaming, buffering, output devices, or audio-session policy
+- which entry plays next, queue/history/repeat/shuffle policy
+- catalog access, persistence, lyrics, artwork, or UI
+- any music-service or network client
+
+The host supplies `AudioEntry` values and configuration. DabMix never resolves
+host metadata or calls a service. Analysis caches, when added, may only be
+derived from audio content or caller-supplied identifiers.
+
+## 2. DabPlayer dependency and public API used
+
+DabPlayer pin: `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1` (recorded in
+`Package.swift`, `Package.resolved`, and `AGENTS.md`).
+
+DabMix uses the additive public multi-deck surface from DabPlayer:
+
+- `DabMixer`, `DabDeck`, `DeckID`, `DabMixerDelegate`
+- `DeckState`, `DeckProgress`, `DeckEvent`
+- `DeckGainEnvelope`, `DeckGainPoint`
+- `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
+  `DabMixerRenderingError`, and `DabMixer.renderOffline(frames:)` for
+  deterministic offline manual-rendering tests
+- core types `AudioEntry`, `AudioSource`, `ResolveReason`/resolvers,
+  `PlayerState`, `PlayerProgress`, `PlayerClock`, `PlayerError`, and
+  `DabPlayerConfiguration`
+
+One shared `DabMixer(configuration:renderingMode:maximumDeckCount: 2)`
+(`.realtime` in production, `.manualRendering` in offline tests) owns the
+output graph and two `DabDeck` instances. DabMix consumes only this public API:
+it never edits DabPlayer or relies on DabPlayer internals. DabMix does not
+install its own render callback; per-frame deck gain and deck scheduling are
+evaluated inside DabPlayer's render callback from the public gain-envelope API.
+
+## 3. Public API
+
+All properties, methods, and delegate callbacks are `@MainActor` isolated.
+Events are delivered in order on the main actor.
+
+```swift
+public enum DabMix {
+    public static let version = "0.1.0"
+}
+
+public struct DabMixConfiguration: Sendable, Equatable {
+    public static let crossfadeSecondsRange = 1...12
+    public static let defaultCrossfadeSeconds = 6
+
+    public var crossfadeSeconds: Int        // clamped to 1...12
+    public var player: DabPlayerConfiguration
+
+    public init(
+        crossfadeSeconds: Int = DabMixConfiguration.defaultCrossfadeSeconds,
+        player: DabPlayerConfiguration = DabPlayerConfiguration()
+    )
+
+    public static func clampCrossfadeSeconds(_ seconds: Int) -> Int
+}
+
+public enum CrossfadeCurve {
+    public static func gains(progress: Double) -> (outgoing: Float, incoming: Float)
+}
+
+public struct CrossfadeSchedule: Equatable, Sendable {
+    public let startTime: TimeInterval
+    public let fadeDuration: TimeInterval
+
+    public static func make(
+        duration: TimeInterval,
+        currentTime: TimeInterval = 0,
+        crossfadeSeconds: Int = DabMixConfiguration.defaultCrossfadeSeconds,
+        isSeekable: Bool = true
+    ) -> CrossfadeSchedule?
+}
+
+public enum DabMixPlayerEvent: Sendable, Equatable {
+    case stateChanged(PlayerState)
+    case currentEntryChanged(entryID: String?)
+    case progress(PlayerProgress)
+    case queueEnded
+    case metadata([String: String])
+    /// An upcoming entry's preload failed terminally while playback continued.
+    case preloadFailed(entryID: String, error: PlayerError)
+    case transitionBegan(
+        fromEntryID: String,
+        toEntryID: String,
+        duration: TimeInterval
+    )
+    case transitionEnded(
+        fromEntryID: String,
+        toEntryID: String,
+        completed: Bool
+    )
+}
+
+@MainActor
+public protocol DabMixPlayerDelegate: AnyObject {
+    func dabMixPlayer(_ player: DabMixPlayer, didEmit event: DabMixPlayerEvent)
+}
+
+@MainActor
+public final class DabMixPlayer {
+    public init(configuration: DabMixConfiguration = DabMixConfiguration())
+
+    public weak var delegate: (any DabMixPlayerDelegate)?
+
+    public internal(set) var state: PlayerState { get }
+    public internal(set) var currentEntry: AudioEntry? { get }
+    public internal(set) var currentTime: TimeInterval { get }
+    public internal(set) var duration: TimeInterval { get }
+    public internal(set) var bufferedTime: TimeInterval? { get }
+    public internal(set) var isSeekable: Bool { get }
+    public var isCrossfading: Bool { get }
+
+    /// Master mixed-bus gain in 0...1; non-finite values become 1.
+    public var volume: Float { get set }
+
+    /// Crossfade duration in whole seconds, clamped to 1...12.
+    public var crossfadeSeconds: Int { get set }
+
+    public func play(_ entry: AudioEntry)
+    public func play(_ entry: AudioEntry, from time: TimeInterval)
+    public func replaceUpcoming(_ entries: [AudioEntry])
+
+    public func pause()
+    public func resume()
+    public func stop(clearQueue: Bool = true)
+    public func seek(to time: TimeInterval)
+
+    public func clock() -> PlayerClock?
+}
+```
+
+## 4. Playback, preloading, and logical session
+
+- `play(_:)` / `play(_:from:)` reset the session, clear any transition,
+  preload, or staged upcoming entry, and start the entry on deck 0. Negative or
+  non-finite start times start from zero. `state` reports loading/playing and
+  transitions as reported by the active deck.
+- `currentEntry` follows the active logical entry. During initial loading the
+  `state` carries the loading entry ID; `currentEntry` is set when the deck
+  becomes playing (or when a transition/handoff begins).
+- `replaceUpcoming(_:)` stages only the first entry behind the active one;
+  passing an empty array clears the staged upcoming entry and any preload.
+  The host owns queue policy and calls this whenever its next-entry choice
+  changes.
+- Preloading starts only when there is no active transition and the active
+  deck is playing, buffering, or paused. The inactive deck calls
+  `DabDeck.prepare(_:)`, which loads silently and settles at `.ready` without
+  producing playback or logging a transition. Preload activity does not change
+  the logical state or emit host-facing transitions. A terminal preload
+  failure emits `.preloadFailed(entryID:error:)` once on the main actor while
+  current playback continues; replacing the staged upcoming entry clears the
+  failed preload and allows a fresh attempt.
+- If preload is ready when the fade boundary approaches, the active deck is
+  the outgoing deck and the preloaded deck becomes the incoming deck. The
+  logical current entry switches to the incoming entry at transition start.
+- While two decks sound, the host still sees one logical current entry and one
+  state/progress stream. Progress, duration, buffered time, and seekability
+  come from the active (incoming) deck during a transition.
+
+## 5. Crossfade contract
+
+- Duration is configured in whole seconds. Allowed range is `1...12`; default
+  is `6`; out-of-range values are clamped, never rejected. Both
+  `DabMixConfiguration` and `DabMixPlayer.crossfadeSeconds` clamp.
+- Equal-power curve for normalized progress `t` in `0...1`:
+
+  ```text
+  outgoing(t) = cos(t * pi / 2)
+  incoming(t) = sin(t * pi / 2)
+  outgoing(t)^2 + incoming(t)^2 = 1
+  ```
+
+  `CrossfadeCurve.gains(progress:)` clamps progress to `0...1` and returns
+  `(1, 0)` for non-finite input. The same gain applies to both stereo channels.
+- Gain envelopes are published to DabPlayer as immutable breakpoint lists
+  (at most 1,024 intervals, endpoints included) and linearly interpolated per
+  output frame by DabPlayer's render callback. The outgoing envelope starts at
+  the fade start frame at gain 1; the incoming envelope starts at entry frame 0
+  at gain 0 and reaches gain 1 at the end of the fade.
+- Scheduling: a crossfade is armed only when the active deck is seekable, has
+  a finite known duration greater than `crossfadeSeconds`, and a matching
+  upcoming entry is preloaded ready. The normal fade starts at
+  `duration - crossfadeSeconds` on the active entry timeline so it ends with
+  the track.
+- DabMix schedules the deck start and envelopes ahead of the boundary with a
+  `0.15` second scheduling lead on the shared bus timeline. The tick task only
+  schedules envelopes and observes completion; gain is never changed by a
+  main-thread gain ramp.
+- On transition start:
+  - the outgoing and incoming envelopes are installed before the incoming deck
+    starts;
+  - the incoming deck starts at the computed bus frame;
+  - `transitionBegan(fromEntryID:toEntryID:duration:)` is emitted with the
+    effective fade duration, followed by
+    `currentEntryChanged(entryID: toEntryID)`;
+  - `state` follows the active incoming deck (normally
+    `.playing(entryID: toEntryID)`).
+- On completion, the outgoing deck is stopped, both gain envelopes are cleared,
+  the active deck's scalar gain is restored to 1, and
+  `transitionEnded(fromEntryID:toEntryID:completed: true)` is emitted. The
+  freed deck becomes available for the next preload.
+
+### Degradation and fallback rules
+
+| Condition | Behavior |
+|---|---|
+| Active duration known, seekable, and `duration > crossfadeSeconds`, preload ready at boundary | Full configured crossfade. |
+| Preload became ready late (fade start is already in the past) | Fade starts at the current position and is shortened to the remaining time; `transitionBegan.duration` reports the effective duration. |
+| Incoming entry is shorter than the fade | Fade is clamped to the incoming entry's known duration. |
+| Known-duration track excluded from crossfade (`duration <= crossfadeSeconds`, or non-seekable with a known finite duration) | No crossfade is armed. Once the upcoming entry is preloaded ready, its deck is scheduled to start at the outgoing track's exact end bus frame with a unity envelope. At natural end the logical entry switches to the incoming entry with `currentEntryChanged`, no `transitionBegan`/`transitionEnded`, and no silent render gap. |
+| Unknown, zero, or non-finite active duration (for example an unknown-duration stream) | No frame-exact schedule is possible. At natural end, the ready preloaded entry is started on the free deck after the end event; a short main-actor/render-buffer gap is possible. Playback of the outgoing entry is never cut early. |
+| Preload fails while current playback continues | Current playback is uninterrupted and `preloadFailed(entryID:error:)` is emitted once (the deck's duplicate failed state/event is not reported again). At the outgoing track's end, the upcoming entry is started fresh on the free deck without a crossfade; if that fresh start fails, the normal `.failed` state surfaces. Starting fresh after the end event can leave a short boundary gap. |
+| No staged upcoming entry when active entry ends | `queueEnded`, then `.stopped`, then `currentEntryChanged(entryID: nil)` are emitted. |
+| Active deck fails | State becomes `.failed(entryID:error:)`, any in-progress transition is ended with `completed: false`, and the tick loop stops. |
+| Outgoing deck ends or fails during a transition | An outgoing natural end completes the transition; an outgoing failure ends the transition with `completed: false` while the incoming deck keeps playing. |
+
+## 6. Transport and controls
+
+- `pause()` pauses the active deck and any outgoing deck currently fading.
+  `resume()` resumes both. Gain envelopes are retained across pause/resume. If
+  a gapless handoff start was pre-scheduled, `pause()` cancels that preload
+  (the staged upcoming entry is retained and re-preloaded when playback
+  resumes).
+- `seek(to:)` is a no-op when there is no active deck, the deck is not
+  seekable, duration is not positive, or the requested time is non-finite. If a
+  transition is active, it is cancelled first (`transitionEnded(... completed:
+  false)`), the outgoing deck is stopped and both envelopes are cleared, then
+  the active deck seeks. A pre-scheduled gapless preload is also cancelled
+  before seeking because its boundary frame is no longer valid. A completed or
+  cancelled transition cannot return the outgoing deck under the new position.
+- `stop(clearQueue:)` unloads both decks, clears envelopes and transitions, and
+  resets logical state/progress. `clearQueue: true` also drops the staged
+  upcoming entry and preload. The tick loop stops.
+- `volume` routes to the shared mixer's master gain and clamps to `0...1`
+  (non-finite input becomes `1`).
+- `clock()` returns the active deck's `PlayerClock`; it returns `nil` when no
+  deck is active.
+
+## 7. Real-time and concurrency rules
+
+- `DabMixPlayer` and `DabMixPlayerDelegate` are main-actor isolated; callbacks
+  and state updates are ordered on the main actor.
+- Decoding, preload, and resolution run off the main and audio threads inside
+  DabPlayer. DabMix adds no locks, allocation, or concurrency hops to any audio
+  render callback: gain evaluation is performed by DabPlayer's documented
+  lock-free render path from immutable envelopes built on the main actor.
+- The 20 ms main-actor tick task is not an audio gain path. It only starts
+  preload, installs the transition schedule/envelopes ahead of the boundary,
+  notices completion at the shared bus frame, and is cancelled on stop/end/
+  deinit.
+- Automated tests must not depend on the live network; injected sources, local
+  fixtures, or local test servers are required.
+- Future analysis work must be cancellable, deterministic, cached locally by
+  content key, never block playback start indefinitely, and never run on the
+  render path.
+
+## 8. Later milestones (not implemented)
+
+- **Track analysis:** deterministic per input, confidence recorded, cached by
+  audio content or caller-supplied key, algorithm version included in the cache
+  key, stale caches rebuildable, advisory rather than ground truth.
+- **AutoMix planning:** uses analysis when confidence is sufficient; missing or
+  low-confidence analysis falls back to the configured crossfade.
+- **Beat matching, EQ/filter sweeps, smart transitions:** out of scope until
+  Milestone 1 crossfade and recovery paths are proven sample-accurate by
+  manual-rendering tests.
+
+No public analysis or AutoMix API is committed yet.
+
+## 9. Versioning
+
+- Semver applies to SwiftPM source compatibility. Removing or renaming public
+  API, or changing documented transition, timing, or loudness semantics,
+  requires a major version bump.
+- Additive API whose defaults preserve existing behavior is a minor change;
+  fixes that do not alter the contract are patches.
+- Update this document, `README.md`, and `docs/adr/` in the same change as any
+  contract change.
+
+## 10. Test coverage and known limits
+
+- **Current test coverage:** 33 tests pass locally.
+  - `CrossfadeTests` covers config clamping, equal-power curve values,
+    monotonicity, and schedule/fallback planning.
+  - `DabMixPlayerTests` covers the state machine, preload, preload-failure
+    reporting (once per failed preload), transition events, framing schedules,
+    pause/resume/seek/stop, and volume with frame-level fake decks and bus.
+  - `ManualRenderingTests` drives `DabMixPlayer` through an AVAudioEngine
+    offline manual-rendering bus (`DabMixBus` test implementation) and checks
+    rendered PCM samples for equal-power crossfade per frame, exact overlap
+    boundaries, exact short-track gapless handoff, unknown-duration fallback,
+    and failed-preload fallback.
+  - `RealMixerManualRenderingTests` drives the production `DabMixerBus` /
+    `DabMixerDeck` adapters over a real `DabMixer` created with
+    `DabMixerRenderingMode.manualRendering` via
+    `DabMixer.renderOffline(frames:)`, using generated local FLAC fixtures. It
+    checks rendered PCM samples for equal-power crossfade per frame, exact
+    overlap boundaries, exact short-track gapless handoff on the real
+    `DabMixer`/`DabDeck` graph, and failed-preload fresh-start fallback with a
+    resolver that fails once, including the single `.preloadFailed` event.
+- **Unknown-duration fallback coverage:** the sample-level unknown-duration
+  fallback check lives in the injected-bus `ManualRenderingTests`; the
+  real-mixer tests cover crossfade, short-track handoff, and failed-preload
+  fresh start.
+- **Post-end fallbacks:** unknown-duration tracks and failed-preload fresh
+  starts cannot be scheduled to an exact boundary frame. They start after the
+  end event is reconciled on the main actor, which can leave a short
+  render-buffer/event-latency gap. Known-duration short tracks are scheduled
+  frame-exactly.
+- **Single upcoming entry:** only the first entry passed to
+  `replaceUpcoming(_:)` is staged; queue ownership and multi-entry lookahead
+  remain with the host.
+- **No manual transition trigger:** transitions are automatic when a staged
+  upcoming entry is ready near the track boundary; there is no explicit
+  "crossfade now" command in this milestone.
+- **Seek during transition:** seeking cancels the transition rather than
+  seeking both decks together; hosts must treat the transition as ended.

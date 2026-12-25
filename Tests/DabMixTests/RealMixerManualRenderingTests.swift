@@ -1,0 +1,409 @@
+import AVFoundation
+import DabPlayer
+import XCTest
+@testable import DabMix
+
+@MainActor
+private final class RealMixerEventRecorder: DabMixPlayerDelegate {
+    var events: [DabMixPlayerEvent] = []
+
+    func dabMixPlayer(_ player: DabMixPlayer, didEmit event: DabMixPlayerEvent) {
+        events.append(event)
+    }
+
+    func count(of event: DabMixPlayerEvent) -> Int {
+        events.filter { $0 == event }.count
+    }
+}
+
+private actor FailOnceResolver {
+    private var attempts = 0
+    let url: URL
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    var attemptCount: Int {
+        attempts
+    }
+
+    func resolve(_ reason: ResolveReason) async throws -> AudioSource {
+        attempts += 1
+        if attempts == 1 {
+            throw NSError(
+                domain: "RealMixerManualRenderingTests",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "simulated preload failure"]
+            )
+        }
+        return .file(url: url)
+    }
+}
+
+@MainActor
+final class RealMixerManualRenderingTests: XCTestCase {
+    private let sampleRate: Double = 8_000
+
+    private func makeEntry(_ id: String, url: URL) -> AudioEntry {
+        AudioEntry(id: id, source: .file(url: url))
+    }
+
+    private func makeTempDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DabMixTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func writeFLAC(
+        named name: String,
+        amplitude: Float,
+        duration: TimeInterval,
+        in directory: URL
+    ) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        let frameCount = Int((duration * sampleRate).rounded())
+        let format = AVAudioFormat(
+            standardFormatWithSampleRate: sampleRate,
+            channels: 2
+        )!
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatFLAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 2
+        ]
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(frameCount)
+        )!
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        for channel in 0..<2 {
+            let samples = buffer.floatChannelData![channel]
+            for index in 0..<frameCount {
+                samples[index] = amplitude
+            }
+        }
+        try file.write(from: buffer)
+        return url
+    }
+
+    private func makeContext(
+        crossfadeSeconds: Int
+    ) -> (player: DabMixPlayer, bus: DabMixerBus, recorder: RealMixerEventRecorder) {
+        let configuration = DabMixConfiguration(
+            crossfadeSeconds: crossfadeSeconds,
+            player: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 1.1,
+                outputSampleRate: sampleRate,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            )
+        )
+        let bus = DabMixerBus(
+            configuration: configuration.player,
+            renderingMode: .manualRendering,
+            declickFrameCount: 0
+        )
+        let player = DabMixPlayer(configuration: configuration, manualTicking: true, bus: bus)
+        let recorder = RealMixerEventRecorder()
+        player.delegate = recorder
+        return (player, bus, recorder)
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 5.0,
+        _ condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        return condition()
+    }
+
+    private func isPreloadReady(_ player: DabMixPlayer) -> Bool {
+        guard let preload = player.preload else { return false }
+        if case .ready = preload.phase { return true }
+        return false
+    }
+
+    private func render(
+        player: DabMixPlayer,
+        bus: DabMixerBus,
+        totalFrames: Int,
+        chunk: Int
+    ) throws -> (left: [Float], right: [Float]) {
+        var left: [Float] = []
+        var right: [Float] = []
+        left.reserveCapacity(totalFrames)
+        right.reserveCapacity(totalFrames)
+        var rendered = 0
+        while rendered < totalFrames {
+            let count = min(chunk, totalFrames - rendered)
+            let block = try bus.mixer.renderOffline(frames: count)
+            XCTAssertEqual(block.frameCount, count)
+            left.append(contentsOf: block.left)
+            right.append(contentsOf: block.right)
+            player.tick()
+            rendered += count
+        }
+        return (left, right)
+    }
+
+    private func envelopeGain(
+        _ envelope: DeckGainEnvelope,
+        at frame: Int64,
+        fallback: Float
+    ) -> Float {
+        let points = envelope.points
+        guard let first = points.first, let last = points.last else { return fallback }
+        if frame < first.frame { return fallback }
+        if frame >= last.frame { return last.gain }
+        for index in 0..<(points.count - 1) {
+            let left = points[index]
+            let right = points[index + 1]
+            if frame >= left.frame, frame <= right.frame {
+                if frame == left.frame { return left.gain }
+                if frame == right.frame { return right.gain }
+                let fraction = Float(frame - left.frame) / Float(right.frame - left.frame)
+                return left.gain + fraction * (right.gain - left.gain)
+            }
+        }
+        return last.gain
+    }
+
+    func testRealMixerCrossfadeMatchesEqualPowerAndHandsOffExactly() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "a.flac",
+            amplitude: 0.25,
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "b.flac",
+            amplitude: 0.5,
+            duration: 1.25,
+            in: directory
+        )
+
+        let context = makeContext(crossfadeSeconds: 1)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        context.player.replaceUpcoming([makeEntry("b", url: urlB)])
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+
+        let rendered = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 14_000,
+            chunk: 160
+        )
+
+        let fadeStart = 4_000
+        let fadeFrames = 8_000
+        let fadeEnd = 12_000
+        let outgoing = CrossfadeEnvelope.outgoing(
+            startFrame: Int64(fadeStart),
+            fadeFrames: Int64(fadeFrames)
+        )
+        let incoming = CrossfadeEnvelope.incoming(fadeFrames: Int64(fadeFrames))
+
+        var maxDiff: Float = 0
+        for frame in 0..<rendered.left.count {
+            let expected: Float
+            if frame < fadeStart {
+                expected = 0.25
+            } else if frame < fadeEnd {
+                let outGain = envelopeGain(outgoing, at: Int64(frame), fallback: 1)
+                let inGain = envelopeGain(
+                    incoming,
+                    at: Int64(frame - fadeStart),
+                    fallback: 1
+                )
+                expected = 0.25 * outGain + 0.5 * inGain
+            } else {
+                expected = 0.5
+            }
+            maxDiff = max(maxDiff, abs(rendered.left[frame] - expected))
+            XCTAssertEqual(rendered.right[frame], rendered.left[frame], accuracy: 1e-4)
+        }
+        XCTAssertLessThan(maxDiff, 1e-4, "max sample diff \(maxDiff)")
+        XCTAssertEqual(
+            rendered.left[8_000],
+            (0.25 + 0.5) * Float(sqrt(0.5)),
+            accuracy: 0.001
+        )
+        XCTAssertEqual(rendered.left[fadeStart - 1], 0.25, accuracy: 1e-4)
+        XCTAssertEqual(rendered.left[fadeEnd], 0.5, accuracy: 1e-4)
+
+        XCTAssertEqual(context.recorder.count(of: .transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 1
+        )), 1)
+        XCTAssertEqual(context.recorder.count(of: .transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )), 1)
+        XCTAssertTrue(context.recorder.events.contains(.currentEntryChanged(entryID: "b")))
+        XCTAssertEqual(context.player.currentEntry?.id, "b")
+        XCTAssertEqual(context.player.state, .playing(entryID: "b"))
+        XCTAssertNil(context.player.transition)
+    }
+
+    func testRealMixerShortTrackGaplessHandoffStartsOnExactBoundary() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "short.flac",
+            amplitude: 0.25,
+            duration: 1.0,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "next.flac",
+            amplitude: 0.5,
+            duration: 1.5,
+            in: directory
+        )
+
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        context.player.replaceUpcoming([makeEntry("b", url: urlB)])
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+
+        let rendered = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 10_240,
+            chunk: 128
+        )
+
+        for frame in 0..<8_000 {
+            XCTAssertEqual(rendered.left[frame], 0.25, accuracy: 1e-4, "frame \(frame)")
+        }
+        for frame in 8_000..<10_240 {
+            XCTAssertEqual(rendered.left[frame], 0.5, accuracy: 1e-4, "frame \(frame)")
+        }
+
+        let switched = await waitUntil {
+            context.player.currentEntry?.id == "b"
+                && context.player.state == .playing(entryID: "b")
+        }
+        XCTAssertTrue(switched)
+        XCTAssertFalse(context.recorder.events.contains(where: { event in
+            if case .transitionBegan = event { return true }
+            if case .transitionEnded = event { return true }
+            return false
+        }))
+        XCTAssertTrue(context.recorder.events.contains(.currentEntryChanged(entryID: "b")))
+        XCTAssertNil(context.player.transition)
+    }
+
+    func testRealMixerFailedPreloadFallsBackToFreshStart() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "current.flac",
+            amplitude: 0.25,
+            duration: 1.0,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "upcoming.flac",
+            amplitude: 0.5,
+            duration: 1.5,
+            in: directory
+        )
+        let resolver = FailOnceResolver(url: urlB)
+        let entryB = AudioEntry(
+            id: "b",
+            source: nil,
+            resolver: { reason in
+                try await resolver.resolve(reason)
+            }
+        )
+
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+
+        context.player.replaceUpcoming([entryB])
+        let preloadFailed = await waitUntil {
+            guard let preload = context.player.preload else { return false }
+            if case .failed = preload.phase { return true }
+            return false
+        }
+        XCTAssertTrue(preloadFailed)
+        let preloadFailures = context.recorder.events.filter { event in
+            if case .preloadFailed = event { return true }
+            return false
+        }
+        XCTAssertEqual(preloadFailures.count, 1)
+        if case .preloadFailed(let entryID, let error) = preloadFailures.first {
+            XCTAssertEqual(entryID, "b")
+            XCTAssertFalse(error.message.isEmpty)
+        } else {
+            XCTFail("expected preloadFailed event")
+        }
+
+        let first = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 8_000,
+            chunk: 128
+        )
+        for frame in 0..<8_000 {
+            XCTAssertEqual(first.left[frame], 0.25, accuracy: 1e-4, "frame \(frame)")
+        }
+        XCTAssertFalse(context.recorder.events.contains(where: { event in
+            if case .transitionBegan = event { return true }
+            return false
+        }))
+
+        let switched = await waitUntil {
+            context.player.currentEntry?.id == "b"
+                && context.player.state == .playing(entryID: "b")
+        }
+        XCTAssertTrue(switched)
+        let resolverAttempts = await resolver.attemptCount
+        XCTAssertGreaterThanOrEqual(resolverAttempts, 2)
+
+        let second = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 512,
+            chunk: 128
+        )
+        for frame in 0..<512 {
+            XCTAssertEqual(second.left[frame], 0.5, accuracy: 1e-4, "frame \(frame)")
+        }
+    }
+}

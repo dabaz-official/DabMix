@@ -1,0 +1,301 @@
+import DabPlayer
+import Foundation
+
+/// Events emitted by ``DabMixPlayer`` on the main actor, in order.
+public enum DabMixPlayerEvent: Sendable, Equatable {
+    /// The logical playback state changed, following the active deck.
+    case stateChanged(PlayerState)
+    /// The logical current entry changed; `nil` means no logical entry.
+    case currentEntryChanged(entryID: String?)
+    /// Progress snapshot for the logical current entry.
+    case progress(PlayerProgress)
+    /// Playback ended naturally with no staged upcoming entry.
+    case queueEnded
+    /// A metadata snapshot for the logical current entry.
+    case metadata([String: String])
+    /// An upcoming entry's preload failed terminally while playback
+    /// continued. Current playback is unaffected; at the active entry's end
+    /// DabMix may still attempt a fresh start on the free deck.
+    case preloadFailed(entryID: String, error: PlayerError)
+    /// A crossfade started; the logical current entry is now the incoming one.
+    case transitionBegan(
+        fromEntryID: String,
+        toEntryID: String,
+        duration: TimeInterval
+    )
+    /// A crossfade ended. `completed` is true when the fade ran its full course.
+    case transitionEnded(
+        fromEntryID: String,
+        toEntryID: String,
+        completed: Bool
+    )
+}
+
+/// Receives ``DabMixPlayerEvent`` values in order on the main actor.
+@MainActor
+public protocol DabMixPlayerDelegate: AnyObject {
+    /// Called on the main actor for each ordered playback or transition event.
+    func dabMixPlayer(_ player: DabMixPlayer, didEmit event: DabMixPlayerEvent)
+}
+
+/// Two-deck playback facade with configurable crossfade transitions on top of
+/// one shared `DabMixer` output bus.
+///
+/// The host still decides which entry comes next and stages it with
+/// ``replaceUpcoming(_:)``. `DabMixPlayer` prewarms that entry on the inactive
+/// deck, schedules its start and both decks' gain envelopes on the shared
+/// output timeline, and keeps one logical current entry for the host.
+@MainActor
+public final class DabMixPlayer {
+    /// Delegate for ordered playback and transition events.
+    public weak var delegate: (any DabMixPlayerDelegate)?
+
+    /// The logical playback state of the shared session.
+    public internal(set) var state: PlayerState = .idle
+    /// The logical current entry; switches to the incoming entry at transition
+    /// start and is `nil` when no logical entry is active.
+    public internal(set) var currentEntry: AudioEntry?
+    /// Current playback position in seconds on the logical current entry.
+    public internal(set) var currentTime: TimeInterval = 0
+    /// Duration of the logical current entry in seconds; zero means unknown.
+    public internal(set) var duration: TimeInterval = 0
+    /// Buffered position in seconds on the logical current timeline, or `nil`.
+    public internal(set) var bufferedTime: TimeInterval?
+    /// Whether the logical current deck can seek.
+    public internal(set) var isSeekable = false
+
+    /// Whether a crossfade transition is currently active.
+    public var isCrossfading: Bool { transition != nil }
+
+    /// Player-level master gain in `0...1` applied on the shared mix bus.
+    /// Out-of-range values are clamped; non-finite input becomes `1`.
+    public var volume: Float {
+        get { bus.volume }
+        set {
+            let clamped = min(max(newValue.isFinite ? newValue : 1, 0), 1)
+            bus.volume = clamped
+        }
+    }
+
+    var crossfadeSecondsStorage: Int
+    /// Crossfade duration in whole seconds. Values outside `1...12` are
+    /// clamped; the default is `6`.
+    public var crossfadeSeconds: Int {
+        get { crossfadeSecondsStorage }
+        set { crossfadeSecondsStorage = DabMixConfiguration.clampCrossfadeSeconds(newValue) }
+    }
+
+    /// Scheduling lead before the fade boundary so deck starts and gain
+    /// envelopes land on the shared output timeline before the render reaches
+    /// them. Gain itself is evaluated per frame by DabPlayer, not by the timer.
+    static let crossfadeScheduleLeadSeconds: TimeInterval = 0.15
+
+    let bus: any DabMixBus
+    let decks: [any DabMixDeck]
+    let manualTicking: Bool
+    var tickTask: Task<Void, Never>?
+
+    /// The entry staged for the next automatic transition.
+    var pendingUpcoming: AudioEntry?
+    /// The preloaded entry and the deck holding it ready.
+    var preload: PreloadState?
+    /// The active crossfade, if any. During a transition `activeDeckIndex` is
+    /// the incoming deck and the outgoing deck keeps fading underneath it.
+    var transition: ActiveTransition?
+    var activeDeckIndex: Int?
+    /// The logical entry last announced through `currentEntryChanged`.
+    var announcedEntryID: String?
+    /// Preload starts are deferred until the next tick while a deck end event
+    /// is unwinding, so the other deck is never reused reentrantly.
+    var deferPreloadUntilTick = false
+
+    struct PreloadState {
+        enum Phase {
+            case loading
+            case ready
+            case failed
+        }
+
+        let deckIndex: Int
+        let entry: AudioEntry
+        var phase: Phase
+        var scheduledStartBusFrame: Int64?
+        var failureReported: Bool
+    }
+
+    struct ActiveTransition {
+        let fromEntryID: String
+        let toEntryID: String
+        let outgoingDeckIndex: Int
+        let incomingDeckIndex: Int
+        let startBusFrame: Int64
+        let fadeFrames: Int64
+        let endBusFrame: Int64
+        let fadeDuration: TimeInterval
+    }
+
+    /// Creates a player using one shared `DabMixer` with two public decks.
+    public convenience init(configuration: DabMixConfiguration = DabMixConfiguration()) {
+        self.init(
+            configuration: configuration,
+            manualTicking: false,
+            bus: DabMixerBus(configuration: configuration.player)
+        )
+    }
+
+    init(
+        configuration: DabMixConfiguration,
+        manualTicking: Bool,
+        bus: any DabMixBus
+    ) {
+        self.manualTicking = manualTicking
+        self.bus = bus
+        self.crossfadeSecondsStorage = DabMixConfiguration.clampCrossfadeSeconds(
+            configuration.crossfadeSeconds
+        )
+        guard let first = bus.makeDeck(id: "dabmix.deck.0"),
+              let second = bus.makeDeck(id: "dabmix.deck.1")
+        else {
+            preconditionFailure("DabMix requires a mixer with two available decks")
+        }
+        self.decks = [first, second]
+        first.delegate = self
+        second.delegate = self
+    }
+
+    deinit {
+        tickTask?.cancel()
+    }
+
+    // MARK: - Transport
+
+    /// Starts `entry` immediately, stopping any transition, preload, or staged
+    /// upcoming entry.
+    public func play(_ entry: AudioEntry) {
+        play(entry, from: 0)
+    }
+
+    /// Starts `entry` at `time`, stopping any transition, preload, or staged
+    /// upcoming entry. Negative or non-finite start times begin at zero.
+    public func play(_ entry: AudioEntry, from time: TimeInterval) {
+        resetSession(clearUpcoming: true)
+        activeDeckIndex = 0
+        let deck = decks[0]
+        deck.gain = 1
+        deck.setGainEnvelope(nil)
+        startTickLoop()
+        deck.play(entry, from: max(0, time))
+    }
+
+    /// Replaces the single entry staged behind the active one. Pass an empty
+    /// array to clear the staged upcoming entry and any preload.
+    ///
+    /// Only the first element is staged; higher-level queue policy remains in
+    /// the host, which calls this whenever its next-entry choice changes.
+    public func replaceUpcoming(_ entries: [AudioEntry]) {
+        let next = entries.first
+        if preload?.entry.id != next?.id {
+            clearPreload()
+        }
+        pendingUpcoming = next
+        if next == nil {
+            clearPreload()
+        }
+        startPreloadIfNeeded()
+    }
+
+    /// Pauses the active deck and any outgoing deck fading beneath it.
+    /// Gain envelopes are retained. Any pre-scheduled gapless preload is
+    /// cancelled and re-preloaded when playback resumes.
+    public func pause() {
+        guard let activeIndex = activeDeckIndex else { return }
+        if preload?.scheduledStartBusFrame != nil {
+            clearPreload()
+        }
+        if let transition {
+            decks[transition.outgoingDeckIndex].pause()
+        }
+        decks[activeIndex].pause()
+    }
+
+    /// Resumes the active deck and any outgoing deck fading beneath it.
+    public func resume() {
+        guard let activeIndex = activeDeckIndex else { return }
+        if let transition {
+            decks[transition.outgoingDeckIndex].resume()
+        }
+        decks[activeIndex].resume()
+    }
+
+    /// Stops both decks and resets logical state/progress. When `clearQueue`
+    /// is true the staged upcoming entry is dropped as well; a stop emits
+    /// `.stopped` and clears ``currentEntry`` when a session was active.
+    public func stop(clearQueue: Bool = true) {
+        let hadCurrent = currentEntry != nil || activeDeckIndex != nil
+        let wasStopped = state == .stopped
+        resetSession(clearUpcoming: clearQueue)
+        stopTickLoop()
+        state = .stopped
+        if !wasStopped || hadCurrent {
+            emit(.stateChanged(.stopped))
+        }
+        if hadCurrent {
+            emit(.currentEntryChanged(entryID: nil))
+        }
+    }
+
+    /// Seeks the active logical deck. A no-op when no deck is active, the deck
+    /// is not seekable, duration is not positive, or `time` is non-finite.
+    /// An in-progress crossfade is cancelled first so the outgoing deck cannot
+    /// return under the new position; a pre-scheduled gapless preload is also
+    /// cancelled because its boundary frame is no longer valid.
+    public func seek(to time: TimeInterval) {
+        guard let activeIndex = activeDeckIndex else { return }
+        let deck = decks[activeIndex]
+        guard deck.isSeekable, deck.duration > 0, time.isFinite else { return }
+        if transition != nil {
+            finishTransition(completed: false)
+        }
+        if preload?.scheduledStartBusFrame != nil {
+            clearPreload()
+        }
+        decks[activeIndex].seek(to: time)
+    }
+
+    /// The active deck's audio-clock timeline, or `nil` when no deck is active.
+    public func clock() -> PlayerClock? {
+        guard let activeIndex = activeDeckIndex else { return nil }
+        return decks[activeIndex].clock()
+    }
+
+    // MARK: - Session helpers
+
+    func resetSession(clearUpcoming: Bool) {
+        activeDeckIndex = nil
+        transition = nil
+        preload = nil
+        announcedEntryID = nil
+        if clearUpcoming {
+            pendingUpcoming = nil
+        }
+        currentEntry = nil
+        currentTime = 0
+        duration = 0
+        bufferedTime = nil
+        isSeekable = false
+        for deck in decks {
+            deck.unload()
+            deck.setGainEnvelope(nil)
+            deck.gain = 1
+        }
+    }
+
+    func deckIndex(of deck: any DabMixDeck) -> Int? {
+        let target = deck as AnyObject
+        return decks.firstIndex { ($0 as AnyObject) === target }
+    }
+
+    func emit(_ event: DabMixPlayerEvent) {
+        delegate?.dabMixPlayer(self, didEmit: event)
+    }
+}

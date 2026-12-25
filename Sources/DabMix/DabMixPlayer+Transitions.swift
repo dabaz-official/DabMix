@@ -1,0 +1,501 @@
+import DabPlayer
+import Foundation
+
+extension DabMixPlayer: DabMixDeckDelegate {
+    func deck(_ deck: any DabMixDeck, didEmit event: DeckEvent) {
+        guard let index = deckIndex(of: deck) else { return }
+        if index == activeDeckIndex {
+            handleActiveEvent(event, at: index)
+        } else if let transition, index == transition.outgoingDeckIndex {
+            handleOutgoingEvent(event, at: index)
+        } else if let preload, index == preload.deckIndex {
+            handlePreloadEvent(event, at: index)
+        }
+    }
+}
+
+extension DabMixPlayer {
+    // MARK: - Active deck
+
+    private func handleActiveEvent(_ event: DeckEvent, at index: Int) {
+        switch event {
+        case .stateChanged(let newState):
+            handleActiveState(newState, at: index)
+        case .currentEntryChanged:
+            // DabMixer reports entry changes at load time; the logical current
+            // entry is announced when the deck actually starts playing, or at
+            // transition/handoff start.
+            break
+        case .progress(let progress):
+            currentTime = progress.currentTime
+            duration = progress.duration.isFinite && progress.duration > 0
+                ? progress.duration
+                : decks[index].duration
+            bufferedTime = progress.bufferedTime
+            isSeekable = decks[index].isSeekable
+            emit(.progress(PlayerProgress(
+                currentTime: progress.currentTime,
+                duration: progress.duration,
+                bufferedTime: progress.bufferedTime
+            )))
+        case .ended(let entryID):
+            handleActiveEnded(entryID, at: index)
+        case .failed:
+            // The preceding stateChanged(.failed) already reported the failure.
+            break
+        case .metadata(let fields):
+            emit(.metadata(fields))
+        }
+    }
+
+    private func handleActiveState(_ newState: DeckState, at index: Int) {
+        switch newState {
+        case .idle, .ready:
+            break
+        case .loading(let entryID):
+            state = .loading(entryID: entryID)
+            emit(.stateChanged(state))
+        case .buffering(let entryID):
+            state = .buffering(entryID: entryID)
+            emit(.stateChanged(state))
+        case .playing(let entryID):
+            if announcedEntryID != entryID {
+                announcedEntryID = entryID
+                currentEntry = decks[index].currentEntry
+                emit(.currentEntryChanged(entryID: entryID))
+            }
+            state = .playing(entryID: entryID)
+            emit(.stateChanged(state))
+            startPreloadIfNeeded()
+        case .paused(let entryID):
+            state = .paused(entryID: entryID)
+            emit(.stateChanged(state))
+        case .stopped:
+            state = .stopped
+            emit(.stateChanged(state))
+        case .ended:
+            // The explicit `.ended` deck event follows and runs handoff/end.
+            break
+        case .failed(let entryID, let error):
+            state = .failed(entryID: entryID, error: error)
+            if transition != nil {
+                finishTransition(completed: false, startPreload: false)
+            }
+            if preload?.scheduledStartBusFrame != nil {
+                clearPreload()
+            }
+            stopTickLoop()
+            emit(.stateChanged(state))
+        }
+    }
+
+    private func handleActiveEnded(_ entryID: String, at index: Int) {
+        if transition != nil {
+            finishTransition(completed: false, startPreload: false)
+        }
+
+        if let next = pendingUpcoming {
+            if handoffToPreloadedIfReady(from: index) {
+                return
+            }
+            startUpcomingFresh(next, replacing: index)
+            return
+        }
+
+        stopTickLoop()
+        activeDeckIndex = nil
+        decks[index].stop()
+        currentEntry = nil
+        announcedEntryID = nil
+        currentTime = 0
+        duration = 0
+        bufferedTime = nil
+        isSeekable = false
+        state = .stopped
+        emit(.queueEnded)
+        emit(.stateChanged(.stopped))
+        emit(.currentEntryChanged(entryID: nil))
+    }
+
+    /// Starts the prewarmed next entry at the current bus frame for short
+    /// tracks, unknown durations, and other no-crossfade fallbacks.
+    private func handoffToPreloadedIfReady(from oldIndex: Int) -> Bool {
+        guard let preload,
+              preload.phase == .ready,
+              preload.deckIndex != oldIndex,
+              let upcoming = pendingUpcoming,
+              preload.entry.id == upcoming.id
+        else {
+            return false
+        }
+
+        let newIndex = preload.deckIndex
+        let newDeck = decks[newIndex]
+        let entry = preload.entry
+        let alreadyScheduled = preload.scheduledStartBusFrame != nil
+        self.preload = nil
+        pendingUpcoming = nil
+        activeDeckIndex = newIndex
+        deferPreloadUntilTick = true
+        newDeck.gain = 1
+        if !alreadyScheduled {
+            newDeck.setGainEnvelope(nil)
+        }
+        currentEntry = entry
+        announcedEntryID = entry.id
+        currentTime = newDeck.currentTime
+        duration = newDeck.duration
+        bufferedTime = newDeck.bufferedTime
+        isSeekable = newDeck.isSeekable
+        emit(.currentEntryChanged(entryID: entry.id))
+        if alreadyScheduled {
+            state = .playing(entryID: entry.id)
+            emit(.stateChanged(state))
+        } else {
+            newDeck.start(atBusFrame: bus.renderedFrames)
+        }
+        deferPreloadUntilTick = false
+        return true
+    }
+
+    /// Last-resort fallback when the next entry was not prewarmed in time or
+    /// its preload failed: start it on the free deck without a crossfade.
+    private func startUpcomingFresh(_ entry: AudioEntry, replacing oldIndex: Int) {
+        let freeIndex = decks.indices.first { $0 != oldIndex } ?? oldIndex
+        if let preload {
+            self.preload = nil
+            decks[preload.deckIndex].unload()
+            decks[preload.deckIndex].setGainEnvelope(nil)
+            decks[preload.deckIndex].gain = 1
+        }
+
+        pendingUpcoming = nil
+        activeDeckIndex = freeIndex
+        deferPreloadUntilTick = true
+        let deck = decks[freeIndex]
+        deck.gain = 1
+        deck.setGainEnvelope(nil)
+        deck.play(entry, from: 0)
+        deferPreloadUntilTick = false
+    }
+
+    // MARK: - Outgoing deck
+
+    private func handleOutgoingEvent(_ event: DeckEvent, at index: Int) {
+        switch event {
+        case .ended:
+            finishTransition(completed: true)
+        case .stateChanged(.failed), .stateChanged(.stopped):
+            finishTransition(completed: false)
+        default:
+            break
+        }
+    }
+
+    // MARK: - Preload deck
+
+    private func handlePreloadEvent(_ event: DeckEvent, at index: Int) {
+        guard let current = preload, current.deckIndex == index else { return }
+        switch event {
+        case .stateChanged(.ready):
+            if current.phase == .loading {
+                preload?.phase = .ready
+            }
+        case .stateChanged(.failed(let entryID, let error)):
+            reportPreloadFailure(
+                entryID: entryID ?? current.entry.id,
+                error: error
+            )
+        case .failed(let entryID, let error):
+            reportPreloadFailure(
+                entryID: entryID ?? current.entry.id,
+                error: error
+            )
+        case .stateChanged(.ended), .ended:
+            preload?.phase = .failed
+            preload?.scheduledStartBusFrame = nil
+        default:
+            break
+        }
+    }
+
+    private func reportPreloadFailure(entryID: String, error: PlayerError) {
+        guard var current = preload else { return }
+        let shouldEmit = !current.failureReported
+        current.phase = .failed
+        current.scheduledStartBusFrame = nil
+        current.failureReported = true
+        preload = current
+        if shouldEmit {
+            emit(.preloadFailed(entryID: entryID, error: error))
+        }
+    }
+
+    // MARK: - Scheduling
+
+    func startPreloadIfNeeded() {
+        guard !deferPreloadUntilTick else { return }
+        guard let entry = pendingUpcoming else {
+            if preload != nil { clearPreload() }
+            return
+        }
+        if let preload {
+            if preload.entry.id == entry.id { return }
+            clearPreload()
+        }
+        guard transition == nil, let activeIndex = activeDeckIndex else { return }
+
+        switch decks[activeIndex].state {
+        case .playing, .buffering, .paused:
+            break
+        default:
+            return
+        }
+
+        let freeIndex = decks.indices.first { $0 != activeIndex }
+        guard let freeIndex else { return }
+        let deck = decks[freeIndex]
+        preload = PreloadState(
+            deckIndex: freeIndex,
+            entry: entry,
+            phase: .loading,
+            scheduledStartBusFrame: nil,
+            failureReported: false
+        )
+        deck.gain = 1
+        deck.setGainEnvelope(nil)
+        deck.prepare(entry)
+    }
+
+    func clearPreload() {
+        guard let preload else { return }
+        self.preload = nil
+        let index = preload.deckIndex
+        guard index != activeDeckIndex,
+              index != transition?.outgoingDeckIndex
+        else {
+            return
+        }
+        let deck = decks[index]
+        deck.unload()
+        deck.setGainEnvelope(nil)
+        deck.gain = 1
+    }
+
+    /// Advances crossfade scheduling and completion. The fade itself is
+    /// evaluated per output frame by DabPlayer's gain envelopes; the timer only
+    /// schedules envelopes ahead of the fade boundary and notices completion.
+    func tick() {
+        startPreloadIfNeeded()
+        if let transition {
+            if bus.renderedFrames >= transition.endBusFrame {
+                finishTransition(completed: true)
+            }
+        } else {
+            checkCrossfadeStart()
+            checkGaplessHandoffStart()
+        }
+    }
+
+    /// Schedules a frame-exact fallback start for tracks that cannot crossfade
+    /// (short tracks and other tracks the crossfade rule excludes) but have a
+    /// known finite duration. Without this, the next deck would start only
+    /// after the main-actor `.ended` event, leaving a render-latency gap.
+    private func checkGaplessHandoffStart() {
+        guard transition == nil,
+              let activeIndex = activeDeckIndex,
+              let preload,
+              preload.phase == .ready,
+              preload.scheduledStartBusFrame == nil,
+              let upcoming = pendingUpcoming,
+              preload.entry.id == upcoming.id,
+              preload.deckIndex != activeIndex,
+              case .playing = decks[activeIndex].state
+        else {
+            return
+        }
+
+        let active = decks[activeIndex]
+        let activeDuration = active.duration
+        let requestedSeconds = TimeInterval(crossfadeSecondsStorage)
+        guard activeDuration.isFinite, activeDuration > 0 else { return }
+        guard !active.isSeekable || activeDuration <= requestedSeconds else { return }
+
+        let sampleRate = bus.sampleRate
+        let durationFrames = Int64((activeDuration * sampleRate).rounded())
+        let currentFrame = active.renderedFrame
+        let remainingFrames = durationFrames - currentFrame
+        guard remainingFrames > 0 else { return }
+
+        let startBusFrame = bus.renderedFrames + remainingFrames
+        let incoming = decks[preload.deckIndex]
+        incoming.gain = 1
+        incoming.setGainEnvelope(DeckGainEnvelope(points: [
+            DeckGainPoint(frame: 0, gain: 1)
+        ]))
+        self.preload?.scheduledStartBusFrame = startBusFrame
+        incoming.start(atBusFrame: startBusFrame)
+    }
+
+    private func checkCrossfadeStart() {
+        guard transition == nil,
+              let activeIndex = activeDeckIndex,
+              let preload,
+              preload.phase == .ready,
+              preload.scheduledStartBusFrame == nil,
+              let upcoming = pendingUpcoming,
+              preload.entry.id == upcoming.id
+        else {
+            return
+        }
+
+        let active = decks[activeIndex]
+        guard case .playing = active.state else { return }
+        let sampleRate = bus.sampleRate
+        let requestedSeconds = TimeInterval(crossfadeSecondsStorage)
+        let activeDuration = active.duration
+        guard active.isSeekable,
+              activeDuration.isFinite,
+              activeDuration > requestedSeconds
+        else {
+            return
+        }
+
+        let durationFrames = Int64((activeDuration * sampleRate).rounded())
+        let requestedFrames = Int64((requestedSeconds * sampleRate).rounded())
+        let desiredStart = durationFrames - requestedFrames
+        guard desiredStart >= 0 else { return }
+
+        let currentFrame = active.renderedFrame
+        let leadFrames = Int64((Self.crossfadeScheduleLeadSeconds * sampleRate).rounded(.up))
+        guard currentFrame + leadFrames >= desiredStart else { return }
+
+        let outStart = max(desiredStart, currentFrame)
+        let remainingOut = durationFrames - outStart
+        guard remainingOut > 0 else { return }
+
+        var fadeFrames = min(requestedFrames, remainingOut)
+        let incoming = decks[preload.deckIndex]
+        if incoming.duration.isFinite, incoming.duration > 0 {
+            let incomingFrames = Int64((incoming.duration * sampleRate).rounded())
+            if incomingFrames > 0 {
+                fadeFrames = min(fadeFrames, incomingFrames)
+            }
+        }
+        guard fadeFrames > 0 else { return }
+
+        let busDelta = max(0, outStart - currentFrame)
+        let startBusFrame = bus.renderedFrames + busDelta
+        startTransition(
+            fromIndex: activeIndex,
+            to: preload,
+            outStartFrame: outStart,
+            startBusFrame: startBusFrame,
+            fadeFrames: fadeFrames
+        )
+    }
+
+    private func startTransition(
+        fromIndex: Int,
+        to preload: PreloadState,
+        outStartFrame: Int64,
+        startBusFrame: Int64,
+        fadeFrames: Int64
+    ) {
+        let toIndex = preload.deckIndex
+        guard decks.indices.contains(fromIndex),
+              decks.indices.contains(toIndex),
+              fromIndex != toIndex
+        else {
+            return
+        }
+
+        let fromDeck = decks[fromIndex]
+        let toDeck = decks[toIndex]
+        guard let fromEntry = currentEntry ?? fromDeck.currentEntry else { return }
+        let toEntry = preload.entry
+        let sampleRate = bus.sampleRate
+        let fadeDuration = TimeInterval(fadeFrames) / sampleRate
+        let outgoingEnvelope = CrossfadeEnvelope.outgoing(
+            startFrame: outStartFrame,
+            fadeFrames: fadeFrames
+        )
+        let incomingEnvelope = CrossfadeEnvelope.incoming(fadeFrames: fadeFrames)
+
+        fromDeck.gain = 1
+        toDeck.gain = 1
+        fromDeck.setGainEnvelope(outgoingEnvelope)
+        toDeck.setGainEnvelope(incomingEnvelope)
+
+        self.preload = nil
+        pendingUpcoming = nil
+        activeDeckIndex = toIndex
+        transition = ActiveTransition(
+            fromEntryID: fromEntry.id,
+            toEntryID: toEntry.id,
+            outgoingDeckIndex: fromIndex,
+            incomingDeckIndex: toIndex,
+            startBusFrame: startBusFrame,
+            fadeFrames: fadeFrames,
+            endBusFrame: startBusFrame + fadeFrames,
+            fadeDuration: fadeDuration
+        )
+        currentEntry = toEntry
+        announcedEntryID = toEntry.id
+        currentTime = toDeck.currentTime
+        duration = toDeck.duration
+        bufferedTime = toDeck.bufferedTime
+        isSeekable = toDeck.isSeekable
+
+        emit(.transitionBegan(
+            fromEntryID: fromEntry.id,
+            toEntryID: toEntry.id,
+            duration: fadeDuration
+        ))
+        emit(.currentEntryChanged(entryID: toEntry.id))
+        toDeck.start(atBusFrame: startBusFrame)
+    }
+
+    func finishTransition(completed: Bool, startPreload: Bool = true) {
+        guard let transition else { return }
+        self.transition = nil
+        let outgoingIndex = transition.outgoingDeckIndex
+        if let activeIndex = activeDeckIndex {
+            let active = decks[activeIndex]
+            active.setGainEnvelope(nil)
+            active.gain = 1
+        }
+        if outgoingIndex != activeDeckIndex {
+            let outgoing = decks[outgoingIndex]
+            outgoing.stop()
+            outgoing.setGainEnvelope(nil)
+            outgoing.gain = 1
+        }
+        emit(.transitionEnded(
+            fromEntryID: transition.fromEntryID,
+            toEntryID: transition.toEntryID,
+            completed: completed
+        ))
+        if startPreload {
+            startPreloadIfNeeded()
+        }
+    }
+
+    // MARK: - Timer
+
+    func startTickLoop() {
+        guard !manualTicking, tickTask == nil else { return }
+        tickTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.tick()
+            }
+        }
+    }
+
+    func stopTickLoop() {
+        tickTask?.cancel()
+        tickTask = nil
+    }
+}

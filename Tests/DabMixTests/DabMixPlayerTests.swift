@@ -1,0 +1,632 @@
+import DabPlayer
+import XCTest
+@testable import DabMix
+
+@MainActor
+private final class FakeDeck: DabMixDeck {
+    let sampleRate: Double
+    weak var delegate: (any DabMixDeckDelegate)?
+
+    var state: DeckState = .idle
+    var currentEntry: AudioEntry?
+    var currentTime: TimeInterval = 0
+    var renderedFrame: Int64 = 0
+    var duration: TimeInterval = 0
+    var bufferedTime: TimeInterval?
+    var isSeekable = true
+    var gain: Float = 1
+    var gainEnvelope: DeckGainEnvelope?
+
+    private(set) var preparedEntries: [AudioEntry] = []
+    private(set) var playedEntries: [AudioEntry] = []
+    private(set) var startBusFrames: [Int64] = []
+    private(set) var pauseCount = 0
+    private(set) var resumeCount = 0
+    private(set) var stopCount = 0
+    private(set) var unloadCount = 0
+    private(set) var seekTimes: [TimeInterval] = []
+
+    init(sampleRate: Double) {
+        self.sampleRate = sampleRate
+    }
+
+    func prepare(_ entry: AudioEntry) {
+        preparedEntries.append(entry)
+        currentEntry = entry
+        renderedFrame = 0
+        currentTime = 0
+        duration = 0
+        gainEnvelope = nil
+        state = .loading(entryID: entry.id)
+        emit(.currentEntryChanged(entryID: entry.id))
+        emit(.stateChanged(state))
+    }
+
+    func play(_ entry: AudioEntry, from time: TimeInterval) {
+        playedEntries.append(entry)
+        currentEntry = entry
+        currentTime = max(0, time)
+        renderedFrame = Int64((currentTime * sampleRate).rounded())
+        duration = 0
+        gainEnvelope = nil
+        state = .loading(entryID: entry.id)
+        emit(.currentEntryChanged(entryID: entry.id))
+        emit(.stateChanged(state))
+    }
+
+    func completeReady(duration: TimeInterval) {
+        guard let entry = currentEntry else { return }
+        self.duration = duration
+        renderedFrame = 0
+        currentTime = 0
+        state = .ready(entryID: entry.id)
+        emit(.stateChanged(state))
+    }
+
+    func completeStartup(duration: TimeInterval) {
+        guard let entry = currentEntry else { return }
+        self.duration = duration
+        state = .playing(entryID: entry.id)
+        emit(.stateChanged(state))
+    }
+
+    func start(atBusFrame frame: Int64) {
+        startBusFrames.append(frame)
+        guard let entry = currentEntry else { return }
+        state = .playing(entryID: entry.id)
+        emit(.stateChanged(state))
+    }
+
+    func resume() {
+        resumeCount += 1
+        guard case .paused(let entryID) = state else { return }
+        state = .playing(entryID: entryID)
+        emit(.stateChanged(state))
+    }
+
+    func pause() {
+        pauseCount += 1
+        guard case .playing(let entryID) = state else { return }
+        state = .paused(entryID: entryID)
+        emit(.stateChanged(state))
+    }
+
+    func stop() {
+        stopCount += 1
+        let hadEntry = currentEntry != nil
+        state = .stopped
+        currentEntry = nil
+        currentTime = 0
+        renderedFrame = 0
+        duration = 0
+        gainEnvelope = nil
+        emit(.stateChanged(state))
+        if hadEntry {
+            emit(.currentEntryChanged(entryID: nil))
+        }
+    }
+
+    func unload() {
+        unloadCount += 1
+        let hadEntry = currentEntry != nil
+        state = .idle
+        currentEntry = nil
+        currentTime = 0
+        renderedFrame = 0
+        duration = 0
+        gainEnvelope = nil
+        emit(.stateChanged(state))
+        if hadEntry {
+            emit(.currentEntryChanged(entryID: nil))
+        }
+    }
+
+    func seek(to time: TimeInterval) {
+        seekTimes.append(time)
+        currentTime = time
+        renderedFrame = Int64((time * sampleRate).rounded())
+        emit(.progress(DeckProgress(
+            currentTime: time,
+            duration: duration,
+            bufferedTime: bufferedTime,
+            renderedFrame: renderedFrame
+        )))
+    }
+
+    func setGainEnvelope(_ envelope: DeckGainEnvelope?) {
+        gainEnvelope = envelope
+    }
+
+    func clock() -> PlayerClock? {
+        nil
+    }
+
+    func advance(to frame: Int64) {
+        renderedFrame = frame
+        currentTime = Double(frame) / sampleRate
+    }
+
+    func finishTrack() {
+        guard let entry = currentEntry else { return }
+        renderedFrame = Int64((duration * sampleRate).rounded())
+        currentTime = duration
+        emit(.progress(DeckProgress(
+            currentTime: duration,
+            duration: duration,
+            bufferedTime: nil,
+            renderedFrame: renderedFrame
+        )))
+        state = .ended(entryID: entry.id)
+        emit(.stateChanged(state))
+        emit(.ended(entryID: entry.id))
+    }
+
+    func fail(_ error: PlayerError) {
+        let entryID = currentEntry?.id
+        state = .failed(entryID: entryID, error: error)
+        emit(.stateChanged(state))
+        emit(.failed(entryID: entryID, error: error))
+    }
+
+    func emit(_ event: DeckEvent) {
+        delegate?.deck(self, didEmit: event)
+    }
+}
+
+@MainActor
+private final class FakeBus: DabMixBus {
+    let sampleRate: Double
+    var volume: Float = 1
+    var renderedFrames: Int64 = 0
+    private(set) var decks: [FakeDeck] = []
+
+    init(sampleRate: Double) {
+        self.sampleRate = sampleRate
+    }
+
+    func makeDeck(id: String) -> (any DabMixDeck)? {
+        let deck = FakeDeck(sampleRate: sampleRate)
+        decks.append(deck)
+        return deck
+    }
+}
+
+@MainActor
+private final class RecordingDelegate: DabMixPlayerDelegate {
+    var events: [DabMixPlayerEvent] = []
+    var onEvent: ((DabMixPlayer, DabMixPlayerEvent) -> Void)?
+
+    func dabMixPlayer(_ player: DabMixPlayer, didEmit event: DabMixPlayerEvent) {
+        events.append(event)
+        onEvent?(player, event)
+    }
+}
+
+@MainActor
+final class DabMixPlayerTests: XCTestCase {
+    private let sampleRate: Double = 1_000
+
+    private func makeEntry(_ id: String) -> AudioEntry {
+        AudioEntry(
+            id: id,
+            source: .file(url: URL(fileURLWithPath: "/dev/null"))
+        )
+    }
+
+    private func makePlayer(
+        crossfadeSeconds: Int = DabMixConfiguration.defaultCrossfadeSeconds
+    ) -> (player: DabMixPlayer, bus: FakeBus, delegate: RecordingDelegate) {
+        let bus = FakeBus(sampleRate: sampleRate)
+        let player = DabMixPlayer(
+            configuration: DabMixConfiguration(crossfadeSeconds: crossfadeSeconds),
+            manualTicking: true,
+            bus: bus
+        )
+        let delegate = RecordingDelegate()
+        player.delegate = delegate
+        return (player, bus, delegate)
+    }
+
+    private func startPlaying(
+        _ entry: AudioEntry,
+        on deck: FakeDeck,
+        player: DabMixPlayer,
+        duration: TimeInterval
+    ) {
+        player.play(entry)
+        deck.completeStartup(duration: duration)
+    }
+
+    private func preload(
+        _ entry: AudioEntry,
+        on deck: FakeDeck,
+        player: DabMixPlayer,
+        duration: TimeInterval
+    ) {
+        player.replaceUpcoming([entry])
+        XCTAssertEqual(deck.state, .loading(entryID: entry.id))
+        deck.completeReady(duration: duration)
+        XCTAssertEqual(deck.state, .ready(entryID: entry.id))
+    }
+
+    private func gain(of envelope: DeckGainEnvelope?, at frame: Int64) -> Float? {
+        guard let envelope else { return nil }
+        let points = envelope.points
+        guard let first = points.first, let last = points.last else { return nil }
+        if frame <= first.frame { return first.gain }
+        if frame >= last.frame { return last.gain }
+        for index in 0..<(points.count - 1) {
+            let left = points[index]
+            let right = points[index + 1]
+            if frame >= left.frame, frame <= right.frame {
+                let fraction = Double(frame - left.frame) / Double(right.frame - left.frame)
+                return left.gain + Float(fraction) * (right.gain - left.gain)
+            }
+        }
+        return last.gain
+    }
+
+    private func startCrossfade(
+        _ context: (player: DabMixPlayer, bus: FakeBus, delegate: RecordingDelegate),
+        from deckA: FakeDeck,
+        onB deckB: FakeDeck,
+        duration: TimeInterval = 30
+    ) {
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: duration)
+        preload(entryB, on: deckB, player: context.player, duration: 20)
+
+        let startFrame = Int64((duration - Double(context.player.crossfadeSeconds)) * sampleRate)
+        let lead = Int64((DabMixPlayer.crossfadeScheduleLeadSeconds * sampleRate).rounded(.up))
+        let triggerFrame = startFrame - lead
+        context.bus.renderedFrames = triggerFrame
+        deckA.advance(to: triggerFrame)
+        context.player.tick()
+    }
+
+    // MARK: - Preload
+
+    func testPreloadPrewarmsSilentlyWithoutPlaybackOrEvents() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: 30)
+        let eventsBeforePreload = context.delegate.events.count
+
+        context.player.replaceUpcoming([entryB])
+        XCTAssertEqual(deckB.preparedEntries.map(\.id), ["b"])
+        XCTAssertTrue(deckB.playedEntries.isEmpty)
+        XCTAssertEqual(deckB.renderedFrame, 0)
+        deckB.completeReady(duration: 20)
+
+        XCTAssertEqual(deckB.state, .ready(entryID: "b"))
+        XCTAssertTrue(deckB.playedEntries.isEmpty)
+        XCTAssertEqual(context.player.currentEntry?.id, "a")
+        XCTAssertEqual(context.delegate.events.count, eventsBeforePreload)
+    }
+
+    // MARK: - Crossfade
+
+    func testCrossfadeSchedulesFramesAndEqualPowerEnvelopes() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startCrossfade(context, from: deckA, onB: deckB)
+
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertEqual(context.player.transition?.fadeDuration, 6)
+        XCTAssertEqual(context.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(context.player.transition?.fadeFrames, 6_000)
+        XCTAssertEqual(context.player.transition?.endBusFrame, 30_000)
+        XCTAssertEqual(context.player.currentEntry?.id, "b")
+        XCTAssertEqual(context.player.state, .playing(entryID: "b"))
+        XCTAssertEqual(deckB.startBusFrames, [24_000])
+        XCTAssertEqual(deckB.state, .playing(entryID: "b"))
+
+        let outgoing = deckA.gainEnvelope
+        let incoming = deckB.gainEnvelope
+        XCTAssertEqual(outgoing?.points.first, DeckGainPoint(frame: 24_000, gain: 1))
+        XCTAssertEqual(outgoing?.points.last, DeckGainPoint(frame: 30_000, gain: 0))
+        XCTAssertEqual(incoming?.points.first, DeckGainPoint(frame: 0, gain: 0))
+        XCTAssertEqual(incoming?.points.last, DeckGainPoint(frame: 6_000, gain: 1))
+        XCTAssertEqual(gain(of: outgoing, at: 27_000) ?? -1, sqrt(0.5), accuracy: 0.001)
+        XCTAssertEqual(gain(of: incoming, at: 3_000) ?? -1, sqrt(0.5), accuracy: 0.001)
+
+        XCTAssertTrue(context.delegate.events.contains(.transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 6
+        )))
+        XCTAssertTrue(context.delegate.events.contains(.currentEntryChanged(entryID: "b")))
+    }
+
+    func testCrossfadeCompletesAtEndBusFrame() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startCrossfade(context, from: deckA, onB: deckB)
+
+        context.bus.renderedFrames = 29_999
+        deckB.advance(to: 5_999)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+        XCTAssertNil(deckB.gainEnvelope)
+        XCTAssertNil(deckA.gainEnvelope)
+        XCTAssertEqual(deckB.gain, 1)
+        XCTAssertGreaterThanOrEqual(deckA.stopCount, 1)
+        XCTAssertTrue(context.delegate.events.contains(.transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )))
+    }
+
+    func testCrossfadeStartsOnlyNearBoundary() {
+        let context = makePlayer()
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(entryA, on: deckA, player: context.player, duration: 30)
+        preload(entryB, on: deckB, player: context.player, duration: 20)
+
+        // Boundary is 24,000 frames; lead is 150 frames.
+        context.bus.renderedFrames = 23_849
+        deckA.advance(to: 23_849)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+    }
+
+    func testCrossfadeRespectsConfiguredDuration() {
+        let context = makePlayer(crossfadeSeconds: 9)
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startCrossfade(context, from: deckA, onB: deckB, duration: 40)
+
+        XCTAssertEqual(context.player.transition?.fadeDuration, 9)
+        XCTAssertEqual(deckB.startBusFrames, [31_000])
+        XCTAssertEqual(gain(of: deckB.gainEnvelope, at: 9_000) ?? -1, 1, accuracy: 0.001)
+        XCTAssertEqual(gain(of: deckB.gainEnvelope, at: 4_500) ?? -1, sqrt(0.5), accuracy: 0.001)
+    }
+
+    func testLatePreloadShortensFadeToRemainingTime() {
+        let context = makePlayer()
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(entryA, on: deckA, player: context.player, duration: 30)
+        preload(entryB, on: deckB, player: context.player, duration: 20)
+
+        context.bus.renderedFrames = 27_000
+        deckA.advance(to: 27_000)
+        context.player.tick()
+        XCTAssertEqual(context.player.transition?.fadeDuration, 3)
+        XCTAssertEqual(context.player.transition?.fadeFrames, 3_000)
+        XCTAssertEqual(deckB.startBusFrames, [27_000])
+        XCTAssertEqual(deckB.gainEnvelope?.points.last, DeckGainPoint(frame: 3_000, gain: 1))
+    }
+
+    func testIncomingShorterThanCrossfadeClampsFade() {
+        let context = makePlayer()
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(entryA, on: deckA, player: context.player, duration: 30)
+        preload(entryB, on: deckB, player: context.player, duration: 4)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertEqual(context.player.transition?.fadeFrames, 4_000)
+        XCTAssertEqual(context.player.transition?.fadeDuration, 4)
+        XCTAssertEqual(deckB.gainEnvelope?.points.last, DeckGainPoint(frame: 4_000, gain: 1))
+    }
+
+    // MARK: - Fallbacks
+
+    func testShortTrackFallsBackToGaplessHandoffAtEnd() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: 4)
+        preload(entryB, on: deckB, player: context.player, duration: 20)
+
+        context.bus.renderedFrames = 3_500
+        deckA.advance(to: 3_500)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+        XCTAssertEqual(context.player.currentEntry?.id, "a")
+        XCTAssertEqual(deckB.startBusFrames, [4_000])
+        XCTAssertEqual(deckB.gainEnvelope?.points, [DeckGainPoint(frame: 0, gain: 1)])
+
+        deckA.finishTrack()
+        XCTAssertEqual(context.player.currentEntry?.id, "b")
+        XCTAssertEqual(context.player.state, .playing(entryID: "b"))
+        XCTAssertNil(context.player.transition)
+        XCTAssertEqual(deckB.startBusFrames, [4_000])
+        XCTAssertFalse(context.delegate.events.contains(.transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 6
+        )))
+        XCTAssertFalse(context.delegate.events.contains(.queueEnded))
+    }
+
+    func testUnknownDurationFallsBackToGaplessHandoff() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: 0)
+        deckA.isSeekable = false
+        preload(entryB, on: deckB, player: context.player, duration: 20)
+
+        context.bus.renderedFrames = 1_000
+        deckA.advance(to: 1_000)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+
+        deckA.finishTrack()
+        XCTAssertEqual(context.player.currentEntry?.id, "b")
+        XCTAssertEqual(context.player.state, .playing(entryID: "b"))
+    }
+
+    func testFailedPreloadFallsBackToStartingUpcomingAtEnd() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: 30)
+        context.player.replaceUpcoming([entryB])
+        XCTAssertEqual(deckB.state, .loading(entryID: "b"))
+        let failure = PlayerError(code: .network, message: "offline")
+        deckB.fail(failure)
+        XCTAssertFalse(context.delegate.events.contains(.stateChanged(
+            .failed(entryID: "b", error: failure)
+        )))
+        let preloadFailures = context.delegate.events.filter { event in
+            if case .preloadFailed = event { return true }
+            return false
+        }
+        XCTAssertEqual(preloadFailures, [
+            .preloadFailed(entryID: "b", error: failure)
+        ])
+
+        deckA.finishTrack()
+        XCTAssertEqual(context.player.state, .loading(entryID: "b"))
+        XCTAssertEqual(deckB.playedEntries.map(\.id), ["b"])
+        deckB.completeStartup(duration: 20)
+        XCTAssertEqual(context.player.currentEntry?.id, "b")
+        XCTAssertEqual(context.player.state, .playing(entryID: "b"))
+    }
+
+    func testNoUpcomingEndsPlaybackWithQueueEnded() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+
+        deckA.finishTrack()
+        XCTAssertTrue(context.delegate.events.contains(.queueEnded))
+        XCTAssertTrue(context.delegate.events.contains(.stateChanged(.stopped)))
+        XCTAssertTrue(context.delegate.events.contains(.currentEntryChanged(entryID: nil)))
+        XCTAssertEqual(context.player.state, .stopped)
+        XCTAssertNil(context.player.currentEntry)
+    }
+
+    // MARK: - Transport during transition
+
+    func testPauseAndResumeFreezeBothDecksDuringTransition() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startCrossfade(context, from: deckA, onB: deckB)
+        let outgoingEnvelope = deckA.gainEnvelope
+        let incomingEnvelope = deckB.gainEnvelope
+
+        context.player.pause()
+        XCTAssertEqual(context.player.state, .paused(entryID: "b"))
+        XCTAssertEqual(deckA.pauseCount, 1)
+        XCTAssertEqual(deckB.pauseCount, 1)
+        XCTAssertEqual(deckA.gainEnvelope, outgoingEnvelope)
+        XCTAssertEqual(deckB.gainEnvelope, incomingEnvelope)
+
+        context.player.resume()
+        XCTAssertEqual(context.player.state, .playing(entryID: "b"))
+        XCTAssertEqual(deckA.resumeCount, 1)
+        XCTAssertEqual(deckB.resumeCount, 1)
+        XCTAssertEqual(deckA.gainEnvelope, outgoingEnvelope)
+        XCTAssertEqual(deckB.gainEnvelope, incomingEnvelope)
+    }
+
+    func testSeekDuringCrossfadeCancelsTransitionAndClearsEnvelopes() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startCrossfade(context, from: deckA, onB: deckB)
+
+        context.player.seek(to: 10)
+        XCTAssertNil(context.player.transition)
+        XCTAssertEqual(deckB.seekTimes, [10])
+        XCTAssertNil(deckB.gainEnvelope)
+        XCTAssertEqual(deckB.gain, 1)
+        XCTAssertNil(deckA.gainEnvelope)
+        XCTAssertGreaterThanOrEqual(deckA.stopCount, 1)
+        XCTAssertTrue(context.delegate.events.contains(.transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: false
+        )))
+    }
+
+    func testStopClearsDecksAndEmitsStopped() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: 30)
+        preload(entryB, on: deckB, player: context.player, duration: 20)
+
+        context.player.stop(clearQueue: true)
+        XCTAssertEqual(context.player.state, .stopped)
+        XCTAssertNil(context.player.currentEntry)
+        XCTAssertTrue(context.delegate.events.contains(.stateChanged(.stopped)))
+        XCTAssertTrue(context.delegate.events.contains(.currentEntryChanged(entryID: nil)))
+        XCTAssertGreaterThanOrEqual(deckA.unloadCount, 1)
+        XCTAssertGreaterThanOrEqual(deckB.unloadCount, 1)
+        XCTAssertNil(deckA.gainEnvelope)
+        XCTAssertNil(deckB.gainEnvelope)
+    }
+
+    func testUpcomingSetAtTransitionStartPreloadsAfterTransitionEnds() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryC = makeEntry("c")
+        context.delegate.onEvent = { player, event in
+            if event == .currentEntryChanged(entryID: "b") {
+                player.replaceUpcoming([entryC])
+            }
+        }
+
+        startCrossfade(context, from: deckA, onB: deckB)
+        XCTAssertEqual(context.player.pendingUpcoming?.id, "c")
+        // Both decks are busy during the fade, so C waits for the outgoing deck.
+        XCTAssertEqual(deckA.preparedEntries.map(\.id), [])
+
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        context.player.tick()
+        XCTAssertEqual(deckA.preparedEntries.map(\.id), ["c"])
+        XCTAssertEqual(deckA.state, .loading(entryID: "c"))
+    }
+
+    func testVolumeRoutesToSharedBusAndClamps() {
+        let context = makePlayer()
+        context.player.volume = 0.5
+        XCTAssertEqual(context.bus.volume, 0.5, accuracy: 0.0001)
+        context.player.volume = 2
+        XCTAssertEqual(context.bus.volume, 1, accuracy: 0.0001)
+        context.player.volume = -1
+        XCTAssertEqual(context.bus.volume, 0, accuracy: 0.0001)
+    }
+}
