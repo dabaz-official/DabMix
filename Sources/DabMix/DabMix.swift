@@ -7,5 +7,5 @@ import Foundation
 /// catalog access, persistence, lyrics, and UI stay outside this package.
 public enum DabMix {
     /// Semantic version of the package's current contract.
-    public static let version = "0.3.0"
+    public static let version = "0.4.0"
 }

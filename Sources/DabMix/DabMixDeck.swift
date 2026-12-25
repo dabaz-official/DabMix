@@ -14,10 +14,13 @@ protocol DabMixDeck: AnyObject {
     var bufferedTime: TimeInterval? { get }
     var isSeekable: Bool { get }
     var gain: Float { get set }
+    var playbackRate: Float { get set }
+    var playbackRateSteps: [DeckPlaybackRatePoint] { get }
 
     func prepare(_ entry: AudioEntry)
     func play(_ entry: AudioEntry, from time: TimeInterval)
     func start(atBusFrame frame: Int64)
+    func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64)
     func resume()
     func pause()
     func stop()
@@ -110,6 +113,15 @@ final class DabMixerDeck: DabMixDeck {
         set { deck.gain = newValue }
     }
 
+    var playbackRate: Float {
+        get { deck.playbackRate }
+        set { deck.playbackRate = newValue }
+    }
+
+    var playbackRateSteps: [DeckPlaybackRatePoint] {
+        deck.playbackRateSteps
+    }
+
     func prepare(_ entry: AudioEntry) {
         deck.prepare(entry)
     }
@@ -120,6 +132,10 @@ final class DabMixerDeck: DabMixDeck {
 
     func start(atBusFrame frame: Int64) {
         deck.start(atBusFrame: frame)
+    }
+
+    func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
+        deck.setPlaybackRate(rate, atBusFrame: frame)
     }
 
     func resume() {

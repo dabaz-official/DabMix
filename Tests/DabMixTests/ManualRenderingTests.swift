@@ -246,6 +246,21 @@ private final class OfflineDeck: DabMixDeck {
         }
     }
 
+    var playbackRate: Float = 1 {
+        didSet { playbackRateSteps = [] }
+    }
+    private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
+
+    func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
+        let point = DeckPlaybackRatePoint(busFrame: frame, rate: rate)
+        if let index = playbackRateSteps.firstIndex(where: { $0.busFrame == point.busFrame }) {
+            playbackRateSteps[index] = point
+        } else {
+            playbackRateSteps.append(point)
+            playbackRateSteps.sort { $0.busFrame < $1.busFrame }
+        }
+    }
+
     func prepare(_ entry: AudioEntry) {
         guard let clip = bus.clip(for: entry) else { return }
         render.samples = clip.samples

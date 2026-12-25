@@ -16,6 +16,10 @@ private final class FakeDeck: DabMixDeck {
     var isSeekable = true
     var gain: Float = 1
     var gainEnvelope: DeckGainEnvelope?
+    var playbackRate: Float = 1 {
+        didSet { playbackRateSteps = [] }
+    }
+    private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
 
     private(set) var preparedEntries: [AudioEntry] = []
     private(set) var playedEntries: [AudioEntry] = []
@@ -75,6 +79,16 @@ private final class FakeDeck: DabMixDeck {
         guard let entry = currentEntry else { return }
         state = .playing(entryID: entry.id)
         emit(.stateChanged(state))
+    }
+
+    func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
+        let point = DeckPlaybackRatePoint(busFrame: frame, rate: rate)
+        if let index = playbackRateSteps.firstIndex(where: { $0.busFrame == point.busFrame }) {
+            playbackRateSteps[index] = point
+        } else {
+            playbackRateSteps.append(point)
+            playbackRateSteps.sort { $0.busFrame < $1.busFrame }
+        }
     }
 
     func resume() {
@@ -268,13 +282,14 @@ final class DabMixPlayerTests: XCTestCase {
 
     private func makeAnalysis(
         beatTimes: [TimeInterval],
-        duration: TimeInterval = 30
+        duration: TimeInterval = 30,
+        bpm: Double = 120
     ) -> TrackAnalysis {
         TrackAnalysis(
             contentKey: "analysis-\(duration)",
             duration: duration,
             sampleRate: sampleRate,
-            tempo: TempoEstimate(bpm: 120, confidence: 1, beatTimes: beatTimes),
+            tempo: TempoEstimate(bpm: bpm, confidence: 1, beatTimes: beatTimes),
             key: KeyEstimate(tonic: .c, mode: .major, confidence: 1),
             energy: EnergyEstimate(
                 averageRMS: 0.2,
@@ -284,6 +299,32 @@ final class DabMixPlayerTests: XCTestCase {
             ),
             cuePoints: []
         )
+    }
+
+    private func makeBeatMatchPlan(
+        outgoingDuration: TimeInterval,
+        incomingDuration: TimeInterval?,
+        outgoingBeatTimes: [TimeInterval] = [24],
+        incomingBeatTimes: [TimeInterval] = [0],
+        outgoingBPM: Double = 120,
+        incomingBPM: Double = 120,
+        configuredSeconds: Int = 6
+    ) -> BeatMatchPlan {
+        BeatMatchPlanner().plan(BeatMatchPlanningInput(
+            outgoingAnalysis: makeAnalysis(
+                beatTimes: outgoingBeatTimes,
+                duration: outgoingDuration,
+                bpm: outgoingBPM
+            ),
+            incomingAnalysis: makeAnalysis(
+                beatTimes: incomingBeatTimes,
+                duration: incomingDuration ?? 10,
+                bpm: incomingBPM
+            ),
+            outgoingDuration: outgoingDuration,
+            incomingDuration: incomingDuration,
+            configuredCrossfadeSeconds: configuredSeconds
+        ))
     }
 
     private func makeAutoMixPlan(
@@ -689,6 +730,170 @@ final class DabMixPlayerTests: XCTestCase {
         XCTAssertEqual(context.player.transition?.startBusFrame, 23_500)
         XCTAssertEqual(context.player.transition?.fadeFrames, 4_000)
         XCTAssertEqual(context.player.transition?.fadeDuration, 4)
+    }
+
+    // MARK: - Beat-match plan application
+
+    func testBeatMatchPlanSchedulesIncomingRateAndRestore() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let plan = makeBeatMatchPlan(
+            outgoingDuration: 30,
+            incomingDuration: 20,
+            outgoingBPM: 120,
+            incomingBPM: 120 / 1.05
+        )
+        XCTAssertEqual(plan.strategy, .beatMatchedCrossfade)
+        XCTAssertEqual(plan.outgoingPlaybackRate, 1.0)
+        XCTAssertEqual(plan.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(plan.startTime, 24)
+
+        context.player.replaceUpcoming(
+            [makeEntry("b")],
+            beatMatchPlan: plan
+        )
+        XCTAssertEqual(deckB.state, .loading(entryID: "b"))
+        deckB.completeReady(duration: 20)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertEqual(context.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(context.player.transition?.fadeFrames, 6_000)
+        XCTAssertEqual(context.player.transition?.endBusFrame, 30_000)
+        XCTAssertEqual(context.player.transition?.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(deckB.playbackRate, Float(1.05), accuracy: 1e-6)
+        XCTAssertEqual(
+            deckB.playbackRateSteps,
+            [DeckPlaybackRatePoint(busFrame: 30_000, rate: 1.0)]
+        )
+        XCTAssertEqual(deckA.playbackRate, 1)
+        XCTAssertTrue(deckA.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deckB.startBusFrames, [24_000])
+        XCTAssertTrue(context.delegate.events.contains(.transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 6
+        )))
+        XCTAssertNil(context.player.stagedBeatMatchPlan)
+
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+        XCTAssertEqual(deckB.playbackRate, 1)
+        XCTAssertTrue(deckB.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deckA.playbackRate, 1)
+        XCTAssertTrue(context.delegate.events.contains(.transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )))
+    }
+
+    func testBeatMatchPlanCoverageFailureUsesLayeredAutoMixFallback() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let plan = makeBeatMatchPlan(
+            outgoingDuration: 30,
+            incomingDuration: 20,
+            outgoingBPM: 120,
+            incomingBPM: 120 / 1.05
+        )
+        XCTAssertEqual(plan.strategy, .beatMatchedCrossfade)
+        XCTAssertEqual(plan.fallbackPlan.strategy, .beatAlignedCrossfade)
+
+        context.player.replaceUpcoming(
+            [makeEntry("b")],
+            beatMatchPlan: plan
+        )
+        // Actual incoming media is too short for rate * fade coverage.
+        deckB.completeReady(duration: 5)
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertEqual(context.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(context.player.transition?.fadeFrames, 5_000)
+        XCTAssertNil(context.player.transition?.incomingPlaybackRate)
+        XCTAssertEqual(deckB.playbackRate, 1)
+        XCTAssertTrue(deckB.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deckB.startBusFrames, [24_000])
+    }
+
+    func testBeatMatchPlanFallbackStrategyAndStaleProvenance() {
+        let fallbackContext = makePlayer()
+        let fallbackA = fallbackContext.bus.decks[0]
+        let fallbackB = fallbackContext.bus.decks[1]
+        startPlaying(makeEntry("a"), on: fallbackA, player: fallbackContext.player, duration: 30)
+        let fallbackPlan = makeBeatMatchPlan(
+            outgoingDuration: 30,
+            incomingDuration: nil
+        )
+        XCTAssertEqual(fallbackPlan.strategy, .fallback)
+        XCTAssertEqual(fallbackPlan.fallbackReason, .unsupportedIncomingDuration)
+        XCTAssertEqual(fallbackPlan.fallbackPlan.strategy, .beatAlignedCrossfade)
+        fallbackContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            beatMatchPlan: fallbackPlan
+        )
+        fallbackB.completeReady(duration: 20)
+        fallbackContext.bus.renderedFrames = 23_850
+        fallbackA.advance(to: 23_850)
+        fallbackContext.player.tick()
+        XCTAssertEqual(fallbackContext.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(fallbackContext.player.transition?.fadeFrames, 6_000)
+        XCTAssertNil(fallbackContext.player.transition?.incomingPlaybackRate)
+        XCTAssertEqual(fallbackB.playbackRate, 1)
+        XCTAssertTrue(fallbackB.playbackRateSteps.isEmpty)
+
+        let staleContext = makePlayer()
+        let staleA = staleContext.bus.decks[0]
+        let staleB = staleContext.bus.decks[1]
+        startPlaying(makeEntry("a"), on: staleA, player: staleContext.player, duration: 30)
+        let accepted = makeBeatMatchPlan(
+            outgoingDuration: 30,
+            incomingDuration: 20,
+            outgoingBPM: 120,
+            incomingBPM: 120 / 1.05
+        )
+        let staleAutoMix = AutoMixPlan(
+            strategy: .beatAlignedCrossfade,
+            crossfadeSeconds: 6,
+            startTime: 24,
+            duration: 6,
+            confidence: 1,
+            fallbackReason: nil,
+            outgoingAlgorithmVersion: "0",
+            incomingAlgorithmVersion: "1"
+        )
+        let stalePlan = BeatMatchPlan(
+            strategy: .beatMatchedCrossfade,
+            outgoingPlaybackRate: 1.0,
+            incomingPlaybackRate: accepted.incomingPlaybackRate,
+            startTime: 24,
+            duration: 6,
+            confidence: 1,
+            fallbackReason: nil,
+            fallbackPlan: staleAutoMix
+        )
+        staleContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            beatMatchPlan: stalePlan
+        )
+        staleB.completeReady(duration: 20)
+        staleContext.bus.renderedFrames = 23_850
+        staleA.advance(to: 23_850)
+        staleContext.player.tick()
+        XCTAssertEqual(staleContext.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(staleContext.player.transition?.fadeFrames, 6_000)
+        XCTAssertNil(staleContext.player.transition?.incomingPlaybackRate)
+        XCTAssertEqual(staleB.playbackRate, 1)
+        XCTAssertTrue(staleB.playbackRateSteps.isEmpty)
     }
 
     // MARK: - Fallbacks

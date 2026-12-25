@@ -4,12 +4,11 @@ A Swift package on top of [DabPlayer](https://github.com/dabaz-official/DabPlaye
 for transitions between tracks on iOS and macOS.
 
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
-> analysis with a versioned local cache), and Milestone 3 (AutoMix planning
-> with frame-scheduled player integration) are implemented. The Milestone 4
-> beat-matched transition contract is drafted in [`docs/interface.md`](docs/interface.md)
-> §13 (proposed, not implemented; requires a DabPlayer per-deck rate
-> capability). See [`docs/interface.md`](docs/interface.md) for the public
-> contract.
+> analysis with a versioned local cache), Milestone 3 (AutoMix planning with
+> frame-scheduled player integration), and Milestone 4A (beat-matched
+> crossfade with per-deck pitch-preserving rate) are implemented. EQ/filter
+> sweeps and other smart DSP remain future work. See
+> [`docs/interface.md`](docs/interface.md) for the public contract.
 
 ## Scope
 
@@ -23,6 +22,8 @@ DabMix owns:
 - deterministic AutoMix planning: beat-aligned equal-power crossfade
   start/duration from advisory analyses, explicit fallback to configured
   crossfade, and frame-scheduled plan application in `DabMixPlayer`
+- deterministic beat-matched crossfade planning and frame-scheduled incoming
+  deck rate application with layered AutoMix/configured fallback
 
 DabMix deliberately does not own:
 
@@ -32,7 +33,7 @@ DabMix deliberately does not own:
 
 ## Dependency
 
-- `DabPlayer` pinned at `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1` in
+- `DabPlayer` pinned at `401dd8f1dd362e8654fae22dc198de13f6e2fa29` in
   `Package.swift` and `Package.resolved`
 
 ## Commands
@@ -60,3 +61,5 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
   — architecture decision for analysis input, deterministic features, and cache
 - [`docs/adr/0003-automix-planning-contract.md`](docs/adr/0003-automix-planning-contract.md)
   — architecture decision for AutoMix planning and fallback
+- [`docs/adr/0004-beat-matched-transitions.md`](docs/adr/0004-beat-matched-transitions.md)
+  — architecture decision for beat-matched planning and per-deck rate application

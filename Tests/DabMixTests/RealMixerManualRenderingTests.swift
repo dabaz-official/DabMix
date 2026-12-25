@@ -97,13 +97,14 @@ final class RealMixerManualRenderingTests: XCTestCase {
     private func makeAnalysis(
         key: String,
         duration: TimeInterval,
-        beatTimes: [TimeInterval]
+        beatTimes: [TimeInterval],
+        bpm: Double = 120
     ) -> TrackAnalysis {
         TrackAnalysis(
             contentKey: key,
             duration: duration,
             sampleRate: sampleRate,
-            tempo: TempoEstimate(bpm: 120, confidence: 1, beatTimes: beatTimes),
+            tempo: TempoEstimate(bpm: bpm, confidence: 1, beatTimes: beatTimes),
             key: KeyEstimate(tonic: .c, mode: .major, confidence: 1),
             energy: EnergyEstimate(
                 averageRMS: 0.2,
@@ -523,5 +524,125 @@ final class RealMixerManualRenderingTests: XCTestCase {
         XCTAssertEqual(context.player.currentEntry?.id, "b")
         XCTAssertEqual(context.player.state, .playing(entryID: "b"))
         XCTAssertNil(context.player.transition)
+    }
+
+    func testRealMixerBeatMatchPlanAppliesIncomingRateAndRestore() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "beat-a.flac",
+            amplitude: 0.25,
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "beat-b.flac",
+            amplitude: 0.5,
+            duration: 1.25,
+            in: directory
+        )
+        let outgoing = makeAnalysis(
+            key: "a",
+            duration: 1.5,
+            beatTimes: [0.5, 1.0],
+            bpm: 126
+        )
+        let incoming = makeAnalysis(
+            key: "b",
+            duration: 1.25,
+            beatTimes: [0],
+            bpm: 120
+        )
+        let plan = BeatMatchPlanner().plan(BeatMatchPlanningInput(
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming,
+            outgoingDuration: 1.5,
+            incomingDuration: 1.25,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(plan.strategy, .beatMatchedCrossfade)
+        XCTAssertEqual(plan.outgoingPlaybackRate, 1.0)
+        XCTAssertEqual(plan.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(plan.startTime, 0.5)
+        XCTAssertEqual(plan.duration ?? -1, 1.0, accuracy: 1e-12)
+
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        context.player.replaceUpcoming(
+            [makeEntry("b", url: urlB)],
+            beatMatchPlan: plan
+        )
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+
+        let rendered = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 15_000,
+            chunk: 160
+        )
+
+        let fadeStart = 4_000
+        let fadeFrames = 8_000
+        let fadeEnd = 12_000
+        let outgoingEnvelope = CrossfadeEnvelope.outgoing(
+            startFrame: Int64(fadeStart),
+            fadeFrames: Int64(fadeFrames)
+        )
+        let incomingEnvelope = CrossfadeEnvelope.incoming(
+            fadeFrames: Int64((Double(fadeFrames) * 1.05).rounded())
+        )
+        var maxDiff: Float = 0
+        for frame in 0..<rendered.left.count {
+            let expected: Float
+            if frame < fadeStart {
+                expected = 0.25
+            } else if frame < fadeEnd {
+                let outputOffset = Int64(frame - fadeStart)
+                let mediaOffset = Int64((Double(outputOffset) * 1.05).rounded())
+                let outGain = envelopeGain(
+                    outgoingEnvelope,
+                    at: Int64(frame),
+                    fallback: 1
+                )
+                let inGain = envelopeGain(
+                    incomingEnvelope,
+                    at: mediaOffset,
+                    fallback: 1
+                )
+                expected = 0.25 * outGain + 0.5 * inGain
+            } else if frame < 13_400 {
+                expected = 0.5
+            } else {
+                continue
+            }
+            maxDiff = max(maxDiff, abs(rendered.left[frame] - expected))
+        }
+        XCTAssertLessThan(maxDiff, 0.01, "max sample diff \(maxDiff)")
+        XCTAssertEqual(rendered.left[0], 0.25, accuracy: 1e-4)
+        XCTAssertEqual(rendered.left[fadeStart - 1], 0.25, accuracy: 1e-4)
+        XCTAssertEqual(rendered.left[8_000], 0.75 * Float(sqrt(0.5)), accuracy: 0.01)
+        XCTAssertEqual(rendered.left[12_100], 0.5, accuracy: 0.01)
+        XCTAssertEqual(context.recorder.count(of: .transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 1
+        )), 1)
+        XCTAssertEqual(context.recorder.count(of: .transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )), 1)
+        XCTAssertNil(context.player.transition)
+        let stopped = await waitUntil {
+            context.player.state == .stopped
+        }
+        XCTAssertTrue(stopped)
     }
 }

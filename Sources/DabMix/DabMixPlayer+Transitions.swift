@@ -1,6 +1,12 @@
 import DabPlayer
 import Foundation
 
+private struct ResolvedTransitionSchedule {
+    let startFrame: Int64
+    let fadeFrames: Int64
+    let incomingPlaybackRate: Double?
+}
+
 extension DabMixPlayer: DabMixDeckDelegate {
     func deck(_ deck: any DabMixDeck, didEmit event: DeckEvent) {
         guard let index = deckIndex(of: deck) else { return }
@@ -104,6 +110,7 @@ extension DabMixPlayer {
 
         stopTickLoop()
         stagedAutoMixPlan = nil
+        stagedBeatMatchPlan = nil
         activeDeckIndex = nil
         decks[index].stop()
         currentEntry = nil
@@ -137,9 +144,11 @@ extension DabMixPlayer {
         self.preload = nil
         pendingUpcoming = nil
         stagedAutoMixPlan = nil
+        stagedBeatMatchPlan = nil
         activeDeckIndex = newIndex
         deferPreloadUntilTick = true
         newDeck.gain = 1
+        newDeck.playbackRate = 1
         if !alreadyScheduled {
             newDeck.setGainEnvelope(nil)
         }
@@ -173,11 +182,13 @@ extension DabMixPlayer {
 
         pendingUpcoming = nil
         stagedAutoMixPlan = nil
+        stagedBeatMatchPlan = nil
         activeDeckIndex = freeIndex
         deferPreloadUntilTick = true
         let deck = decks[freeIndex]
         deck.gain = 1
         deck.setGainEnvelope(nil)
+        deck.playbackRate = 1
         deck.play(entry, from: 0)
         deferPreloadUntilTick = false
     }
@@ -267,6 +278,7 @@ extension DabMixPlayer {
         )
         deck.gain = 1
         deck.setGainEnvelope(nil)
+        deck.playbackRate = 1
         deck.prepare(entry)
     }
 
@@ -283,6 +295,7 @@ extension DabMixPlayer {
         deck.unload()
         deck.setGainEnvelope(nil)
         deck.gain = 1
+        deck.playbackRate = 1
     }
 
     /// Advances crossfade scheduling and completion. The fade itself is
@@ -322,12 +335,17 @@ extension DabMixPlayer {
         let activeDuration = active.duration
         let requestedSeconds = TimeInterval(crossfadeSecondsStorage)
         guard activeDuration.isFinite, activeDuration > 0 else { return }
-        guard !active.isSeekable || activeDuration <= requestedSeconds else { return }
 
         let sampleRate = bus.sampleRate
         let durationFrames = Int64((activeDuration * sampleRate).rounded())
         let currentFrame = active.renderedFrame
-        if applicableAutoMixSchedule(
+        let incoming = decks[preload.deckIndex]
+        if applicableBeatMatchSchedule(
+            activeDurationFrames: durationFrames,
+            sampleRate: sampleRate,
+            currentFrame: currentFrame,
+            incoming: incoming
+        ) != nil || applicableAutoMixSchedule(
             activeDurationFrames: durationFrames,
             sampleRate: sampleRate,
             currentFrame: currentFrame
@@ -340,13 +358,46 @@ extension DabMixPlayer {
         guard remainingFrames > 0 else { return }
 
         let startBusFrame = bus.renderedFrames + remainingFrames
-        let incoming = decks[preload.deckIndex]
         incoming.gain = 1
+        incoming.playbackRate = 1
         incoming.setGainEnvelope(DeckGainEnvelope(points: [
             DeckGainPoint(frame: 0, gain: 1)
         ]))
         self.preload?.scheduledStartBusFrame = startBusFrame
         incoming.start(atBusFrame: startBusFrame)
+    }
+
+    private func timelineSchedule(
+        startTime: TimeInterval,
+        duration: TimeInterval,
+        activeDurationFrames: Int64,
+        sampleRate: Double,
+        currentFrame: Int64
+    ) -> (startFrame: Int64, fadeFrames: Int64)? {
+        guard startTime.isFinite,
+              duration.isFinite,
+              startTime >= 0,
+              duration >= 1,
+              duration <= 12 else {
+            return nil
+        }
+        let expectedStart = Int64((startTime * sampleRate).rounded())
+        let expectedFade = Int64((duration * sampleRate).rounded())
+        let expectedEnd = Int64(((startTime + duration) * sampleRate).rounded())
+        guard expectedStart >= currentFrame,
+              expectedStart >= 0,
+              expectedFade > 0,
+              abs(expectedEnd - activeDurationFrames) <= 1 else {
+            return nil
+        }
+        let fadeFrames = activeDurationFrames - expectedStart
+        guard fadeFrames > 0,
+              abs(fadeFrames - expectedFade) <= 1,
+              Double(fadeFrames) >= sampleRate,
+              Double(fadeFrames) <= 12 * sampleRate else {
+            return nil
+        }
+        return (expectedStart, fadeFrames)
     }
 
     /// Validates a staged beat-aligned AutoMix plan against the active deck's
@@ -363,34 +414,59 @@ extension DabMixPlayer {
               plan.outgoingAlgorithmVersion == TrackAnalysisAlgorithm.version,
               plan.incomingAlgorithmVersion == TrackAnalysisAlgorithm.version,
               let startTime = plan.startTime,
-              let duration = plan.duration,
-              startTime.isFinite,
-              duration.isFinite,
-              startTime >= 0,
-              duration >= 1,
-              duration <= 12
-        else {
+              let duration = plan.duration else {
             return nil
         }
-        let expectedStart = Int64((startTime * sampleRate).rounded())
-        let expectedFade = Int64((duration * sampleRate).rounded())
-        let expectedEnd = Int64(((startTime + duration) * sampleRate).rounded())
-        guard expectedStart >= currentFrame,
-              expectedStart >= 0,
-              expectedFade > 0,
-              abs(expectedEnd - activeDurationFrames) <= 1
-        else {
+        return timelineSchedule(
+            startTime: startTime,
+            duration: duration,
+            activeDurationFrames: activeDurationFrames,
+            sampleRate: sampleRate,
+            currentFrame: currentFrame
+        )
+    }
+
+    /// Validates a staged beat-matched plan and its incoming duration/rate
+    /// bounds. Returns nil when the layered AutoMix fallback should be used.
+    private func applicableBeatMatchSchedule(
+        activeDurationFrames: Int64,
+        sampleRate: Double,
+        currentFrame: Int64,
+        incoming: any DabMixDeck
+    ) -> (startFrame: Int64, fadeFrames: Int64, incomingPlaybackRate: Double)? {
+        guard let plan = stagedBeatMatchPlan,
+              plan.strategy == .beatMatchedCrossfade,
+              plan.fallbackPlan.strategy == .beatAlignedCrossfade,
+              plan.fallbackPlan.outgoingAlgorithmVersion == TrackAnalysisAlgorithm.version,
+              plan.fallbackPlan.incomingAlgorithmVersion == TrackAnalysisAlgorithm.version,
+              let outgoingRate = plan.outgoingPlaybackRate,
+              outgoingRate == 1.0,
+              let incomingRate = plan.incomingPlaybackRate,
+              incomingRate.isFinite,
+              incomingRate >= Double(DeckPlaybackRateRange.minimum),
+              incomingRate <= Double(DeckPlaybackRateRange.maximum),
+              let startTime = plan.startTime,
+              let duration = plan.duration else {
             return nil
         }
-        let fadeFrames = activeDurationFrames - expectedStart
-        guard fadeFrames > 0,
-              abs(fadeFrames - expectedFade) <= 1,
-              Double(fadeFrames) >= sampleRate,
-              Double(fadeFrames) <= 12 * sampleRate
-        else {
+        guard let schedule = timelineSchedule(
+            startTime: startTime,
+            duration: duration,
+            activeDurationFrames: activeDurationFrames,
+            sampleRate: sampleRate,
+            currentFrame: currentFrame
+        ) else {
             return nil
         }
-        return (expectedStart, fadeFrames)
+        guard incoming.duration.isFinite, incoming.duration > 0 else {
+            return nil
+        }
+        let incomingFrames = incoming.duration * sampleRate
+        let requiredMediaFrames = incomingRate * Double(schedule.fadeFrames)
+        guard requiredMediaFrames <= incomingFrames + 1 else {
+            return nil
+        }
+        return (schedule.startFrame, schedule.fadeFrames, incomingRate)
     }
 
     private func checkCrossfadeStart() {
@@ -420,9 +496,20 @@ extension DabMixPlayer {
         let durationFrames = Int64((activeDuration * sampleRate).rounded())
         let currentFrame = active.renderedFrame
         let leadFrames = Int64((Self.crossfadeScheduleLeadSeconds * sampleRate).rounded(.up))
+        let incoming = decks[preload.deckIndex]
         let desiredStart: Int64
         let requestedFrames: Int64
-        if let planSchedule = applicableAutoMixSchedule(
+        var incomingPlaybackRate: Double?
+        if let beatSchedule = applicableBeatMatchSchedule(
+            activeDurationFrames: durationFrames,
+            sampleRate: sampleRate,
+            currentFrame: currentFrame,
+            incoming: incoming
+        ) {
+            desiredStart = beatSchedule.startFrame
+            requestedFrames = beatSchedule.fadeFrames
+            incomingPlaybackRate = beatSchedule.incomingPlaybackRate
+        } else if let planSchedule = applicableAutoMixSchedule(
             activeDurationFrames: durationFrames,
             sampleRate: sampleRate,
             currentFrame: currentFrame
@@ -442,7 +529,6 @@ extension DabMixPlayer {
         guard remainingOut > 0 else { return }
 
         var fadeFrames = min(requestedFrames, remainingOut)
-        let incoming = decks[preload.deckIndex]
         if incoming.duration.isFinite, incoming.duration > 0 {
             let incomingFrames = Int64((incoming.duration * sampleRate).rounded())
             if incomingFrames > 0 {
@@ -458,7 +544,8 @@ extension DabMixPlayer {
             to: preload,
             outStartFrame: outStart,
             startBusFrame: startBusFrame,
-            fadeFrames: fadeFrames
+            fadeFrames: fadeFrames,
+            incomingPlaybackRate: incomingPlaybackRate
         )
     }
 
@@ -467,7 +554,8 @@ extension DabMixPlayer {
         to preload: PreloadState,
         outStartFrame: Int64,
         startBusFrame: Int64,
-        fadeFrames: Int64
+        fadeFrames: Int64,
+        incomingPlaybackRate: Double?
     ) {
         let toIndex = preload.deckIndex
         guard decks.indices.contains(fromIndex),
@@ -487,16 +575,31 @@ extension DabMixPlayer {
             startFrame: outStartFrame,
             fadeFrames: fadeFrames
         )
-        let incomingEnvelope = CrossfadeEnvelope.incoming(fadeFrames: fadeFrames)
+        // Gain envelopes are evaluated in each deck's media timeline; the
+        // incoming deck consumes `incomingPlaybackRate` media frames per output
+        // frame, so its envelope must span the matching media-frame count.
+        let envelopeRate = incomingPlaybackRate ?? 1.0
+        let incomingEnvelopeFrames = max(1, Int64((Double(fadeFrames) * envelopeRate).rounded()))
+        let incomingEnvelope = CrossfadeEnvelope.incoming(
+            fadeFrames: incomingEnvelopeFrames
+        )
 
         fromDeck.gain = 1
         toDeck.gain = 1
+        let endBusFrame = startBusFrame + fadeFrames
+        if let incomingPlaybackRate {
+            toDeck.playbackRate = Float(incomingPlaybackRate)
+            toDeck.setPlaybackRate(1.0, atBusFrame: endBusFrame)
+        } else {
+            toDeck.playbackRate = 1
+        }
         fromDeck.setGainEnvelope(outgoingEnvelope)
         toDeck.setGainEnvelope(incomingEnvelope)
 
         self.preload = nil
         pendingUpcoming = nil
         stagedAutoMixPlan = nil
+        stagedBeatMatchPlan = nil
         activeDeckIndex = toIndex
         transition = ActiveTransition(
             fromEntryID: fromEntry.id,
@@ -505,8 +608,9 @@ extension DabMixPlayer {
             incomingDeckIndex: toIndex,
             startBusFrame: startBusFrame,
             fadeFrames: fadeFrames,
-            endBusFrame: startBusFrame + fadeFrames,
-            fadeDuration: fadeDuration
+            endBusFrame: endBusFrame,
+            fadeDuration: fadeDuration,
+            incomingPlaybackRate: incomingPlaybackRate
         )
         currentEntry = toEntry
         announcedEntryID = toEntry.id
@@ -532,12 +636,14 @@ extension DabMixPlayer {
             let active = decks[activeIndex]
             active.setGainEnvelope(nil)
             active.gain = 1
+            active.playbackRate = 1
         }
         if outgoingIndex != activeDeckIndex {
             let outgoing = decks[outgoingIndex]
             outgoing.stop()
             outgoing.setGainEnvelope(nil)
             outgoing.gain = 1
+            outgoing.playbackRate = 1
         }
         emit(.transitionEnded(
             fromEntryID: transition.fromEntryID,

@@ -99,6 +99,8 @@ public final class DabMixPlayer {
     var pendingUpcoming: AudioEntry?
     /// Optional host-supplied AutoMix plan for the staged upcoming entry.
     var stagedAutoMixPlan: AutoMixPlan?
+    /// Optional host-supplied beat-match plan for the staged upcoming entry.
+    var stagedBeatMatchPlan: BeatMatchPlan?
     /// The preloaded entry and the deck holding it ready.
     var preload: PreloadState?
     /// The active crossfade, if any. During a transition `activeDeckIndex` is
@@ -134,6 +136,7 @@ public final class DabMixPlayer {
         let fadeFrames: Int64
         let endBusFrame: Int64
         let fadeDuration: TimeInterval
+        let incomingPlaybackRate: Double?
     }
 
     /// Creates a player using one shared `DabMixer` with two public decks.
@@ -206,12 +209,40 @@ public final class DabMixPlayer {
         _ entries: [AudioEntry],
         autoMixPlan: AutoMixPlan? = nil
     ) {
+        stageUpcoming(entries, autoMixPlan: autoMixPlan, beatMatchPlan: nil)
+    }
+
+    /// Replaces the staged upcoming entry with an optional beat-match plan.
+    ///
+    /// A `.beatMatchedCrossfade` plan is applied only when the active and
+    /// incoming track timelines and durations validate and the incoming deck's
+    /// media coverage fits; otherwise the layered `fallbackPlan` (AutoMix
+    /// beat-aligned or configured crossfade) runs unchanged. Passing an empty
+    /// entry array clears the staged entry, preload, and both plans. Entry/plan
+    /// pairing remains the host's responsibility.
+    public func replaceUpcoming(
+        _ entries: [AudioEntry],
+        beatMatchPlan: BeatMatchPlan
+    ) {
+        stageUpcoming(
+            entries,
+            autoMixPlan: beatMatchPlan.fallbackPlan,
+            beatMatchPlan: beatMatchPlan
+        )
+    }
+
+    private func stageUpcoming(
+        _ entries: [AudioEntry],
+        autoMixPlan: AutoMixPlan?,
+        beatMatchPlan: BeatMatchPlan?
+    ) {
         let next = entries.first
         if preload?.entry.id != next?.id {
             clearPreload()
         }
         pendingUpcoming = next
         stagedAutoMixPlan = next == nil ? nil : autoMixPlan
+        stagedBeatMatchPlan = next == nil ? nil : beatMatchPlan
         if next == nil {
             clearPreload()
         }
@@ -292,6 +323,7 @@ public final class DabMixPlayer {
         if clearUpcoming {
             pendingUpcoming = nil
             stagedAutoMixPlan = nil
+            stagedBeatMatchPlan = nil
         }
         currentEntry = nil
         currentTime = 0
@@ -302,6 +334,7 @@ public final class DabMixPlayer {
             deck.unload()
             deck.setGainEnvelope(nil)
             deck.gain = 1
+            deck.playbackRate = 1
         }
     }
 
