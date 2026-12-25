@@ -266,6 +266,42 @@ final class DabMixPlayerTests: XCTestCase {
         return last.gain
     }
 
+    private func makeAnalysis(
+        beatTimes: [TimeInterval],
+        duration: TimeInterval = 30
+    ) -> TrackAnalysis {
+        TrackAnalysis(
+            contentKey: "analysis-\(duration)",
+            duration: duration,
+            sampleRate: sampleRate,
+            tempo: TempoEstimate(bpm: 120, confidence: 1, beatTimes: beatTimes),
+            key: KeyEstimate(tonic: .c, mode: .major, confidence: 1),
+            energy: EnergyEstimate(
+                averageRMS: 0.2,
+                peak: 0.4,
+                confidence: 1,
+                samples: []
+            ),
+            cuePoints: []
+        )
+    }
+
+    private func makeAutoMixPlan(
+        outgoingDuration: TimeInterval,
+        beatTimes: [TimeInterval],
+        configuredSeconds: Int = 6
+    ) -> AutoMixPlan {
+        AutoMixPlanner().plan(AutoMixPlanningInput(
+            outgoingAnalysis: makeAnalysis(
+                beatTimes: beatTimes,
+                duration: outgoingDuration
+            ),
+            incomingAnalysis: makeAnalysis(beatTimes: [1, 2]),
+            outgoingDuration: outgoingDuration,
+            configuredCrossfadeSeconds: configuredSeconds
+        ))
+    }
+
     private func startCrossfade(
         _ context: (player: DabMixPlayer, bus: FakeBus, delegate: RecordingDelegate),
         from deckA: FakeDeck,
@@ -435,6 +471,224 @@ final class DabMixPlayerTests: XCTestCase {
         XCTAssertEqual(context.player.transition?.fadeFrames, 4_000)
         XCTAssertEqual(context.player.transition?.fadeDuration, 4)
         XCTAssertEqual(deckB.gainEnvelope?.points.last, DeckGainPoint(frame: 4_000, gain: 1))
+    }
+
+    // MARK: - AutoMix plan application
+
+    func testAutoMixPlanSchedulesBeatAlignedStartAndDuration() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: 30)
+        let plan = makeAutoMixPlan(
+            outgoingDuration: 30,
+            beatTimes: [23.5],
+            configuredSeconds: 6
+        )
+        XCTAssertEqual(plan.strategy, .beatAlignedCrossfade)
+        XCTAssertEqual(plan.startTime, 23.5)
+        XCTAssertEqual(plan.duration ?? -1, 6.5, accuracy: 1e-12)
+
+        context.player.replaceUpcoming([entryB], autoMixPlan: plan)
+        XCTAssertEqual(deckB.state, .loading(entryID: "b"))
+        deckB.completeReady(duration: 20)
+
+        // Plan start is 23.5 s; configured fallback would start at 24 s.
+        context.bus.renderedFrames = 23_349
+        deckA.advance(to: 23_349)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+
+        context.bus.renderedFrames = 23_350
+        deckA.advance(to: 23_350)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertEqual(context.player.transition?.startBusFrame, 23_500)
+        XCTAssertEqual(context.player.transition?.fadeFrames, 6_500)
+        XCTAssertEqual(context.player.transition?.endBusFrame, 30_000)
+        XCTAssertEqual(context.player.transition?.fadeDuration, 6.5)
+        XCTAssertEqual(deckB.startBusFrames, [23_500])
+        XCTAssertEqual(
+            deckA.gainEnvelope?.points.first,
+            DeckGainPoint(frame: 23_500, gain: 1)
+        )
+        XCTAssertEqual(
+            deckA.gainEnvelope?.points.last,
+            DeckGainPoint(frame: 30_000, gain: 0)
+        )
+        XCTAssertEqual(
+            deckB.gainEnvelope?.points.last,
+            DeckGainPoint(frame: 6_500, gain: 1)
+        )
+        XCTAssertTrue(context.delegate.events.contains(.transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 6.5
+        )))
+        XCTAssertNil(context.player.stagedAutoMixPlan)
+
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_500)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+        XCTAssertTrue(context.delegate.events.contains(.transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )))
+    }
+
+    func testAutoMixPlanAppliesBeforeConfiguredShortTrackFallback() {
+        let context = makePlayer(crossfadeSeconds: 6)
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let entryA = makeEntry("a")
+        let entryB = makeEntry("b")
+        startPlaying(entryA, on: deckA, player: context.player, duration: 4)
+        let plan = makeAutoMixPlan(
+            outgoingDuration: 4,
+            beatTimes: [2],
+            configuredSeconds: 6
+        )
+        XCTAssertEqual(plan.strategy, .beatAlignedCrossfade)
+        XCTAssertEqual(plan.startTime, 2)
+        XCTAssertEqual(plan.duration, 2)
+
+        context.player.replaceUpcoming([entryB], autoMixPlan: plan)
+        deckB.completeReady(duration: 10)
+
+        // A valid plan suppresses the pre-scheduled gapless fallback.
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+        XCTAssertTrue(deckB.startBusFrames.isEmpty)
+
+        context.bus.renderedFrames = 1_850
+        deckA.advance(to: 1_850)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertEqual(context.player.transition?.startBusFrame, 2_000)
+        XCTAssertEqual(context.player.transition?.fadeFrames, 2_000)
+        XCTAssertEqual(context.player.transition?.endBusFrame, 4_000)
+        XCTAssertEqual(context.player.transition?.fadeDuration, 2)
+        XCTAssertEqual(deckB.startBusFrames, [2_000])
+        XCTAssertEqual(
+            deckB.gainEnvelope?.points.last,
+            DeckGainPoint(frame: 2_000, gain: 1)
+        )
+    }
+
+    func testInvalidOrFallbackAutoMixPlansUseConfiguredCrossfade() {
+        let mismatchContext = makePlayer()
+        let mismatchA = mismatchContext.bus.decks[0]
+        let mismatchB = mismatchContext.bus.decks[1]
+        startPlaying(makeEntry("a"), on: mismatchA, player: mismatchContext.player, duration: 28)
+        let wrongDurationPlan = makeAutoMixPlan(
+            outgoingDuration: 30,
+            beatTimes: [23.5],
+            configuredSeconds: 6
+        )
+        mismatchContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: wrongDurationPlan
+        )
+        mismatchB.completeReady(duration: 20)
+        mismatchContext.bus.renderedFrames = 21_850
+        mismatchA.advance(to: 21_850)
+        mismatchContext.player.tick()
+        XCTAssertEqual(mismatchContext.player.transition?.startBusFrame, 22_000)
+        XCTAssertEqual(mismatchContext.player.transition?.fadeFrames, 6_000)
+
+        let missedContext = makePlayer()
+        let missedA = missedContext.bus.decks[0]
+        let missedB = missedContext.bus.decks[1]
+        startPlaying(makeEntry("a"), on: missedA, player: missedContext.player, duration: 30)
+        let missedPlan = makeAutoMixPlan(
+            outgoingDuration: 30,
+            beatTimes: [23.5],
+            configuredSeconds: 6
+        )
+        missedContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: missedPlan
+        )
+        missedB.completeReady(duration: 20)
+        missedContext.bus.renderedFrames = 24_000
+        missedA.advance(to: 24_000)
+        missedContext.player.tick()
+        XCTAssertEqual(missedContext.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(missedContext.player.transition?.fadeFrames, 6_000)
+
+        let fallbackContext = makePlayer()
+        let fallbackA = fallbackContext.bus.decks[0]
+        let fallbackB = fallbackContext.bus.decks[1]
+        startPlaying(makeEntry("a"), on: fallbackA, player: fallbackContext.player, duration: 30)
+        let fallbackPlan = AutoMixPlanner().plan(AutoMixPlanningInput(
+            outgoingAnalysis: nil,
+            incomingAnalysis: makeAnalysis(beatTimes: [1, 2]),
+            outgoingDuration: 30,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(fallbackPlan.strategy, .configuredCrossfade)
+        fallbackContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: fallbackPlan
+        )
+        fallbackB.completeReady(duration: 20)
+        fallbackContext.bus.renderedFrames = 23_850
+        fallbackA.advance(to: 23_850)
+        fallbackContext.player.tick()
+        XCTAssertEqual(fallbackContext.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(fallbackContext.player.transition?.fadeFrames, 6_000)
+
+        let staleContext = makePlayer()
+        let staleA = staleContext.bus.decks[0]
+        let staleB = staleContext.bus.decks[1]
+        startPlaying(makeEntry("a"), on: staleA, player: staleContext.player, duration: 30)
+        let stalePlan = AutoMixPlan(
+            strategy: .beatAlignedCrossfade,
+            crossfadeSeconds: 6,
+            startTime: 23.5,
+            duration: 6.5,
+            confidence: 1,
+            fallbackReason: nil,
+            outgoingAlgorithmVersion: "0",
+            incomingAlgorithmVersion: "1"
+        )
+        staleContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: stalePlan
+        )
+        staleB.completeReady(duration: 20)
+        staleContext.bus.renderedFrames = 23_850
+        staleA.advance(to: 23_850)
+        staleContext.player.tick()
+        XCTAssertEqual(staleContext.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(staleContext.player.transition?.fadeFrames, 6_000)
+    }
+
+    func testAutoMixPlanClampsFadeToShorterIncomingEntry() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let plan = makeAutoMixPlan(
+            outgoingDuration: 30,
+            beatTimes: [23.5],
+            configuredSeconds: 6
+        )
+        context.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: plan
+        )
+        deckB.completeReady(duration: 4)
+        context.bus.renderedFrames = 23_350
+        deckA.advance(to: 23_350)
+        context.player.tick()
+        XCTAssertEqual(context.player.transition?.startBusFrame, 23_500)
+        XCTAssertEqual(context.player.transition?.fadeFrames, 4_000)
+        XCTAssertEqual(context.player.transition?.fadeDuration, 4)
     }
 
     // MARK: - Fallbacks

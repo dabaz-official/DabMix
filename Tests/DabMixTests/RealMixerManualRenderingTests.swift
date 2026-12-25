@@ -94,6 +94,27 @@ final class RealMixerManualRenderingTests: XCTestCase {
         return url
     }
 
+    private func makeAnalysis(
+        key: String,
+        duration: TimeInterval,
+        beatTimes: [TimeInterval]
+    ) -> TrackAnalysis {
+        TrackAnalysis(
+            contentKey: key,
+            duration: duration,
+            sampleRate: sampleRate,
+            tempo: TempoEstimate(bpm: 120, confidence: 1, beatTimes: beatTimes),
+            key: KeyEstimate(tonic: .c, mode: .major, confidence: 1),
+            energy: EnergyEstimate(
+                averageRMS: 0.2,
+                peak: 0.5,
+                confidence: 1,
+                samples: []
+            ),
+            cuePoints: []
+        )
+    }
+
     private func makeContext(
         crossfadeSeconds: Int
     ) -> (player: DabMixPlayer, bus: DabMixerBus, recorder: RealMixerEventRecorder) {
@@ -405,5 +426,102 @@ final class RealMixerManualRenderingTests: XCTestCase {
         for frame in 0..<512 {
             XCTAssertEqual(second.left[frame], 0.5, accuracy: 1e-4, "frame \(frame)")
         }
+    }
+
+    func testRealMixerAutoMixPlanSchedulesBeatAlignedCrossfade() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "automix-a.flac",
+            amplitude: 0.25,
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "automix-b.flac",
+            amplitude: 0.5,
+            duration: 1.25,
+            in: directory
+        )
+        let plan = AutoMixPlanner().plan(AutoMixPlanningInput(
+            outgoingAnalysis: makeAnalysis(
+                key: "a",
+                duration: 1.5,
+                beatTimes: [0.5, 1.0]
+            ),
+            incomingAnalysis: makeAnalysis(
+                key: "b",
+                duration: 1.25,
+                beatTimes: [0.25]
+            ),
+            outgoingDuration: 1.5,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(plan.strategy, .beatAlignedCrossfade)
+        XCTAssertEqual(plan.startTime, 0.5)
+        XCTAssertEqual(plan.duration ?? -1, 1.0, accuracy: 1e-12)
+
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        context.player.replaceUpcoming(
+            [makeEntry("b", url: urlB)],
+            autoMixPlan: plan
+        )
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+
+        let rendered = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 14_000,
+            chunk: 160
+        )
+
+        let fadeStart = 4_000
+        let fadeFrames = 8_000
+        let fadeEnd = 12_000
+        let outgoing = CrossfadeEnvelope.outgoing(
+            startFrame: Int64(fadeStart),
+            fadeFrames: Int64(fadeFrames)
+        )
+        let incoming = CrossfadeEnvelope.incoming(fadeFrames: Int64(fadeFrames))
+        var maxDiff: Float = 0
+        for frame in 0..<rendered.left.count {
+            let expected: Float
+            if frame < fadeStart {
+                expected = 0.25
+            } else if frame < fadeEnd {
+                let outGain = envelopeGain(outgoing, at: Int64(frame), fallback: 1)
+                let inGain = envelopeGain(
+                    incoming,
+                    at: Int64(frame - fadeStart),
+                    fallback: 1
+                )
+                expected = 0.25 * outGain + 0.5 * inGain
+            } else {
+                expected = 0.5
+            }
+            maxDiff = max(maxDiff, abs(rendered.left[frame] - expected))
+        }
+        XCTAssertLessThan(maxDiff, 1e-4, "max sample diff \(maxDiff)")
+        XCTAssertEqual(context.recorder.count(of: .transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 1
+        )), 1)
+        XCTAssertEqual(context.recorder.count(of: .transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )), 1)
+        XCTAssertEqual(context.player.currentEntry?.id, "b")
+        XCTAssertEqual(context.player.state, .playing(entryID: "b"))
+        XCTAssertNil(context.player.transition)
     }
 }

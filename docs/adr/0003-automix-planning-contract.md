@@ -1,6 +1,6 @@
 # 0003 — Beat-aligned AutoMix planning over advisory analysis
 
-- **Status:** proposed (contract accepted for implementation; not implemented)
+- **Status:** accepted
 - **Date:** 2026-12-26
 
 ## Context
@@ -37,8 +37,8 @@ Constraints:
   value-typed `AutoMixConfiguration` and `AutoMixPlan` result. The planner
   consumes already-produced `TrackAnalysis?` values plus playback context; it
   does not decode audio, call `TrackAnalyzer`, perform cache I/O, or touch
-  `DabMixPlayer` during planning. The host may compute/cache analyses first
-  and apply a plan in a later integration step.
+  `DabMixPlayer` during planning. The host computes/caches analyses, invokes
+  the planner, and passes the resulting plan with the staged upcoming entry.
 - `AutoMixConfiguration` carries per-feature confidence thresholds for tempo,
   key, and energy. Defaults are `0.5` for each; values are clamped to `0...1`
   (non-finite input becomes `1`, the strict value). Thresholds change only
@@ -85,11 +85,23 @@ Constraints:
   low energy confidence, missing beat grid, incompatible key, unsupported
   outgoing duration, no aligned beat. Fallback always means the existing
   configured crossfade path, not a degraded smart transition.
-- **Integration boundary (future step):** applying a plan to `DabMixPlayer`
-  will be a separate additive integration that preserves the single logical
-  session, frame-scheduled starts, transition events, and existing fallback
-  behavior. It must not move planning or analysis into the render callback or
-  the tick task, and it must not make AutoMix mandatory for hosts.
+- **Player integration:** `DabMixPlayer.replaceUpcoming(_:autoMixPlan:)` stages
+  the plan with the upcoming entry. A `.beatAlignedCrossfade` plan is applied
+  only when both provenance versions match the current algorithm version, the
+  start/duration values are finite and in bounds, the active deck is seekable
+  and playing with a known finite duration, the plan's rounded start frame has
+  not passed, its rounded end frame matches the active track duration within
+  one frame, and the derived fade frames are `1...12` seconds within one frame
+  of the plan duration. Otherwise the existing configured crossfade/gapless
+  path runs unchanged using the player's configured seconds. A valid plan
+  schedules the same frame-based start/envelopes, suppresses pre-scheduled
+  short-track gapless fallback, clamps a fade to a shorter incoming entry, and
+  preserves transition events and the single logical session. Plans are
+  consumed on transition/fresh handoff and cleared on session reset/stop.
+  This preserves the single logical session, frame-scheduled starts,
+  transition events, and existing fallback behavior. Planning and analysis
+  never run in the render callback or the tick task, and AutoMix is never
+  mandatory for hosts.
 
 ### Alternatives rejected
 
@@ -118,8 +130,9 @@ Constraints:
 
 - Easier: planning is deterministic and unit-testable with synthetic
   `TrackAnalysis` values, fallback reasons are observable, configured
-  crossfade remains the guaranteed baseline, and cached analysis stays
-  independent of policy thresholds.
+  crossfade remains the guaranteed baseline, cached analysis stays
+  independent of policy thresholds, and valid plans are applied on the
+  player's frame timeline including real `DabMixer` manual-rendering tests.
 - Harder: the planner is only as good as confidence estimates and the simple
   major/minor/key-compatibility table; incoming entries cannot be phase-locked
   and no beat matching/energy shaping exists. AutoMix integration with the

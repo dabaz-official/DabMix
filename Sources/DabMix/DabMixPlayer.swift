@@ -97,6 +97,8 @@ public final class DabMixPlayer {
 
     /// The entry staged for the next automatic transition.
     var pendingUpcoming: AudioEntry?
+    /// Optional host-supplied AutoMix plan for the staged upcoming entry.
+    var stagedAutoMixPlan: AutoMixPlan?
     /// The preloaded entry and the deck holding it ready.
     var preload: PreloadState?
     /// The active crossfade, if any. During a transition `activeDeckIndex` is
@@ -188,16 +190,28 @@ public final class DabMixPlayer {
     }
 
     /// Replaces the single entry staged behind the active one. Pass an empty
-    /// array to clear the staged upcoming entry and any preload.
+    /// array to clear the staged upcoming entry, any preload, and any AutoMix
+    /// plan.
     ///
     /// Only the first element is staged; higher-level queue policy remains in
     /// the host, which calls this whenever its next-entry choice changes.
-    public func replaceUpcoming(_ entries: [AudioEntry]) {
+    ///
+    /// - Parameter autoMixPlan: Optional plan produced by ``AutoMixPlanner``
+    ///   for this upcoming entry. A `.beatAlignedCrossfade` plan is applied
+    ///   only when its start/duration match the active track's actual frame
+    ///   timeline and its start has not passed; otherwise the configured
+    ///   crossfade/fallback path runs unchanged. `.configuredCrossfade` plans
+    ///   and `nil` both select the configured baseline.
+    public func replaceUpcoming(
+        _ entries: [AudioEntry],
+        autoMixPlan: AutoMixPlan? = nil
+    ) {
         let next = entries.first
         if preload?.entry.id != next?.id {
             clearPreload()
         }
         pendingUpcoming = next
+        stagedAutoMixPlan = next == nil ? nil : autoMixPlan
         if next == nil {
             clearPreload()
         }
@@ -277,6 +291,7 @@ public final class DabMixPlayer {
         announcedEntryID = nil
         if clearUpcoming {
             pendingUpcoming = nil
+            stagedAutoMixPlan = nil
         }
         currentEntry = nil
         currentTime = 0

@@ -103,6 +103,7 @@ extension DabMixPlayer {
         }
 
         stopTickLoop()
+        stagedAutoMixPlan = nil
         activeDeckIndex = nil
         decks[index].stop()
         currentEntry = nil
@@ -135,6 +136,7 @@ extension DabMixPlayer {
         let alreadyScheduled = preload.scheduledStartBusFrame != nil
         self.preload = nil
         pendingUpcoming = nil
+        stagedAutoMixPlan = nil
         activeDeckIndex = newIndex
         deferPreloadUntilTick = true
         newDeck.gain = 1
@@ -170,6 +172,7 @@ extension DabMixPlayer {
         }
 
         pendingUpcoming = nil
+        stagedAutoMixPlan = nil
         activeDeckIndex = freeIndex
         deferPreloadUntilTick = true
         let deck = decks[freeIndex]
@@ -324,6 +327,15 @@ extension DabMixPlayer {
         let sampleRate = bus.sampleRate
         let durationFrames = Int64((activeDuration * sampleRate).rounded())
         let currentFrame = active.renderedFrame
+        if applicableAutoMixSchedule(
+            activeDurationFrames: durationFrames,
+            sampleRate: sampleRate,
+            currentFrame: currentFrame
+        ) != nil {
+            return
+        }
+        guard !active.isSeekable || activeDuration <= requestedSeconds else { return }
+
         let remainingFrames = durationFrames - currentFrame
         guard remainingFrames > 0 else { return }
 
@@ -335,6 +347,50 @@ extension DabMixPlayer {
         ]))
         self.preload?.scheduledStartBusFrame = startBusFrame
         incoming.start(atBusFrame: startBusFrame)
+    }
+
+    /// Validates a staged beat-aligned AutoMix plan against the active deck's
+    /// actual frame timeline. Returns nil when the plan is absent, stale,
+    /// fallback-only, malformed, mismatched to the active duration, or its
+    /// start frame has already passed; callers then use configured fallback.
+    private func applicableAutoMixSchedule(
+        activeDurationFrames: Int64,
+        sampleRate: Double,
+        currentFrame: Int64
+    ) -> (startFrame: Int64, fadeFrames: Int64)? {
+        guard let plan = stagedAutoMixPlan,
+              plan.strategy == .beatAlignedCrossfade,
+              plan.outgoingAlgorithmVersion == TrackAnalysisAlgorithm.version,
+              plan.incomingAlgorithmVersion == TrackAnalysisAlgorithm.version,
+              let startTime = plan.startTime,
+              let duration = plan.duration,
+              startTime.isFinite,
+              duration.isFinite,
+              startTime >= 0,
+              duration >= 1,
+              duration <= 12
+        else {
+            return nil
+        }
+        let expectedStart = Int64((startTime * sampleRate).rounded())
+        let expectedFade = Int64((duration * sampleRate).rounded())
+        let expectedEnd = Int64(((startTime + duration) * sampleRate).rounded())
+        guard expectedStart >= currentFrame,
+              expectedStart >= 0,
+              expectedFade > 0,
+              abs(expectedEnd - activeDurationFrames) <= 1
+        else {
+            return nil
+        }
+        let fadeFrames = activeDurationFrames - expectedStart
+        guard fadeFrames > 0,
+              abs(fadeFrames - expectedFade) <= 1,
+              Double(fadeFrames) >= sampleRate,
+              Double(fadeFrames) <= 12 * sampleRate
+        else {
+            return nil
+        }
+        return (expectedStart, fadeFrames)
     }
 
     private func checkCrossfadeStart() {
@@ -356,18 +412,29 @@ extension DabMixPlayer {
         let activeDuration = active.duration
         guard active.isSeekable,
               activeDuration.isFinite,
-              activeDuration > requestedSeconds
+              activeDuration > 0
         else {
             return
         }
 
         let durationFrames = Int64((activeDuration * sampleRate).rounded())
-        let requestedFrames = Int64((requestedSeconds * sampleRate).rounded())
-        let desiredStart = durationFrames - requestedFrames
-        guard desiredStart >= 0 else { return }
-
         let currentFrame = active.renderedFrame
         let leadFrames = Int64((Self.crossfadeScheduleLeadSeconds * sampleRate).rounded(.up))
+        let desiredStart: Int64
+        let requestedFrames: Int64
+        if let planSchedule = applicableAutoMixSchedule(
+            activeDurationFrames: durationFrames,
+            sampleRate: sampleRate,
+            currentFrame: currentFrame
+        ) {
+            desiredStart = planSchedule.startFrame
+            requestedFrames = planSchedule.fadeFrames
+        } else {
+            guard activeDuration > requestedSeconds else { return }
+            requestedFrames = Int64((requestedSeconds * sampleRate).rounded())
+            desiredStart = durationFrames - requestedFrames
+        }
+        guard desiredStart >= 0 else { return }
         guard currentFrame + leadFrames >= desiredStart else { return }
 
         let outStart = max(desiredStart, currentFrame)
@@ -429,6 +496,7 @@ extension DabMixPlayer {
 
         self.preload = nil
         pendingUpcoming = nil
+        stagedAutoMixPlan = nil
         activeDeckIndex = toIndex
         transition = ActiveTransition(
             fromEntryID: fromEntry.id,

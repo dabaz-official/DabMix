@@ -3,6 +3,6 @@ import XCTest
 
 final class DabMixTests: XCTestCase {
     func testPackageScaffold() {
-        XCTAssertEqual(DabMix.version, "0.2.0")
+        XCTAssertEqual(DabMix.version, "0.3.0")
     }
 }

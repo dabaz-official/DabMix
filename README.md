@@ -3,11 +3,11 @@
 A Swift package on top of [DabPlayer](https://github.com/dabaz-official/DabPlayer)
 for transitions between tracks on iOS and macOS.
 
-> **Status:** Milestone 1 (dual-deck crossfade) and Milestone 2 (offline track
-> analysis with a versioned local cache) are implemented. The Milestone 3
-> AutoMix planning contract and ADR 0003 are drafted; planner implementation
-> and player integration are next. See [`docs/interface.md`](docs/interface.md)
-> for the public contract.
+> **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
+> analysis with a versioned local cache), and Milestone 3 (AutoMix planning
+> with frame-scheduled player integration) are implemented. Beat matching and
+> smart DSP transitions remain future work. See
+> [`docs/interface.md`](docs/interface.md) for the public contract.
 
 ## Scope
 
@@ -18,7 +18,9 @@ DabMix owns:
   (1–12, default 6) and loudness-smooth curves
 - track analysis: tempo/beat grid, key, energy, cue points, confidence, and
   local algorithm-versioned cache (host-supplied mono PCM input)
-- AutoMix transition planning with graceful fallback to crossfade
+- deterministic AutoMix planning: beat-aligned equal-power crossfade
+  start/duration from advisory analyses, explicit fallback to configured
+  crossfade, and frame-scheduled plan application in `DabMixPlayer`
 
 DabMix deliberately does not own:
 
@@ -55,4 +57,4 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 - [`docs/adr/0002-track-analysis-boundary-and-cache.md`](docs/adr/0002-track-analysis-boundary-and-cache.md)
   — architecture decision for analysis input, deterministic features, and cache
 - [`docs/adr/0003-automix-planning-contract.md`](docs/adr/0003-automix-planning-contract.md)
-  — proposed architecture decision for AutoMix planning and fallback
+  — architecture decision for AutoMix planning and fallback

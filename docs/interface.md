@@ -1,11 +1,12 @@
 # DabMix Interface Contract
 
-> **Status:** Milestone 1 (dual-deck crossfade) and Milestone 2 (offline
-> track analysis) are implemented against DabPlayer
-> `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. The Milestone 3 AutoMix planning
-> contract is drafted in §9 (planned API, not implemented yet). The project
-> contract in [`AGENTS.md`](../AGENTS.md) is authoritative; this document
-> describes the public behavior and limits of the current implementation.
+> **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
+> analysis), and Milestone 3 (AutoMix planning and frame-scheduled player
+> integration) are implemented against DabPlayer
+> `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. Beat matching, EQ/filter
+> sweeps, and smart DSP transitions remain future work. The project contract
+> in [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
+> public behavior and limits of the current implementation.
 
 ## 1. Scope and boundary
 
@@ -20,8 +21,9 @@ DabMix owns:
 - one logical playback session for the host while two decks sound
 - offline deterministic track analysis: tempo/beat grid, key, energy, cue
   points, confidence, and an algorithm-versioned local cache
-- AutoMix planning policy as defined in §9 (contract drafted; implementation
-  follows in Milestone 3)
+- deterministic AutoMix planning (beat-aligned equal-power crossfade start and
+  duration, or configured-crossfade fallback) and frame-scheduled application
+  to the dual-deck player as defined in §9
 
 DabMix does not own:
 
@@ -65,7 +67,7 @@ Events are delivered in order on the main actor.
 
 ```swift
 public enum DabMix {
-    public static let version = "0.2.0"
+    public static let version = "0.3.0"
 }
 
 public struct DabMixConfiguration: Sendable, Equatable {
@@ -147,6 +149,10 @@ public final class DabMixPlayer {
     public func play(_ entry: AudioEntry)
     public func play(_ entry: AudioEntry, from time: TimeInterval)
     public func replaceUpcoming(_ entries: [AudioEntry])
+    public func replaceUpcoming(
+        _ entries: [AudioEntry],
+        autoMixPlan: AutoMixPlan? = nil
+    )
 
     public func pause()
     public func resume()
@@ -389,8 +395,8 @@ public actor TrackAnalyzer {
   segmentation or intro/outro classifier is provided.
 - **Overall confidence:** conservative minimum of tempo, key, and energy
   confidences. Consumers must still inspect individual features and apply
-  their own thresholds; AutoMix fallback rules are not implemented in this
-  milestone.
+  their own thresholds; AutoMix planning in §9 consumes these confidences and
+  applies configurable thresholds plus configured-crossfade fallback.
 - **Cache:** derived JSON is stored under `Caches/DabMix/Analysis` by default or
   in the injected `cacheDirectory`. The cache filename is the SHA-256 of
   `algorithmVersion + contentKey`; stored payloads are verified to match both
@@ -423,23 +429,23 @@ public actor TrackAnalyzer {
 - Analysis in §7 is opt-in, off the main/audio threads, deterministic, cached
   locally by content key with the algorithm version, and cancellable; it never
   blocks playback start or runs on the render path.
-- AutoMix planning in §9 is proposed as pure value planning over completed
-  analyses; it must never run on the render path or invoke analysis itself.
+- AutoMix planning in §9 is pure value planning over completed analyses;
+  plan application only validates and schedules existing frame-based deck
+  starts/envelopes on the main actor and never runs on the render path.
 - Automated tests must not depend on the live network; injected sources, local
   fixtures, or local test servers are required.
 
-## 9. AutoMix planning contract (Milestone 3 — proposed, not implemented)
+## 9. AutoMix planning (Milestone 3 — implemented)
 
-This section is the agreed contract for Milestone 3. The planner types and
-methods below are planned public API and are **not compiled yet**; an additive
-implementation, player integration, and tests follow.
-
-The planner only decides whether a beat-aligned equal-power crossfade is
-appropriate and where it starts. It does not perform beat matching/tempo sync,
-key shifting, EQ/filter sweeps, energy shaping, or incoming start-offset
+The planner decides whether a beat-aligned equal-power crossfade is
+appropriate and where it starts, and the player can apply the plan with
+frame-level bus scheduling. It does not perform beat matching/tempo sync, key
+shifting, EQ/filter sweeps, energy shaping, or incoming start-offset
 selection. Configured crossfade fallback remains the guaranteed baseline.
+Analysis remains separate and host-invoked; the planner never calls
+`TrackAnalyzer` or decodes audio.
 
-### Planned public API
+### Public API
 
 ```swift
 public struct AutoMixConfiguration: Sendable, Equatable {
@@ -566,20 +572,57 @@ public struct AutoMixPlanner: Sendable {
   natural track end; it is neither rounded to a whole second nor allowed to
   start/end outside the track.
 - **Behavior boundaries:** incoming entries still start at their first frame,
-  gain curves remain equal-power, and plan application must preserve the
-  single logical session and existing transition events. Planning is pure and
+  gain curves remain equal-power, and plan application preserves the single
+  logical session and existing transition events. Planning is pure and
   deterministic; it performs no I/O, decoding, analysis invocation, cache
   access, or network calls.
 
+### Player integration
+
+- `replaceUpcoming(_ entries:autoMixPlan:)` stages the optional plan together
+  with the first upcoming entry. Passing an empty array clears the staged
+  entry, preload, and plan. Calling it with a new entry or plan replaces the
+  previous staged plan.
+- A `.beatAlignedCrossfade` plan is applied only when the active deck is
+  seekable, playing, and has a known finite positive duration, and the plan
+  is usable against the actual frame timeline:
+  - both analysis provenance versions equal `TrackAnalysisAlgorithm.version`;
+  - `startTime` and `duration` are finite, `startTime >= 0`, and
+    `duration` is in `1...12` seconds;
+  - the plan's rounded start frame is not before the active deck's current
+    rendered frame when checked;
+  - the plan's rounded end frame (`startTime + duration`) matches the active
+    deck's rounded duration frame within one frame;
+  - the effective fade frame count derived from the actual track end is
+    positive, within `1...12` seconds, and within one frame of the rounded
+    plan duration.
+- When a usable AutoMix plan exists, it determines the schedule (including
+  shortening the fade to remaining time if the incoming entry is shorter),
+  suppresses the pre-scheduled short-track gapless fallback until the plan
+  starts, and uses the existing equal-power envelopes, frame-based
+  `start(atBusFrame:)`, transition events, and single logical entry switch.
+  `transitionBegan.duration` reports the effective duration. Plan duration
+  may be continuous seconds inside `1...12`.
+- If the plan is `nil`, `.configuredCrossfade`, stale, malformed, mismatched
+  to the active duration (more than one frame), or its start frame has already
+  passed before scheduling, the player falls back to the existing configured
+  crossfade/gapless rules using `DabMixPlayer.crossfadeSeconds`. A fallback
+  plan's `crossfadeSeconds` does not override the player's configured value;
+  the host should configure planner input and player with the same value.
+- The plan is consumed when a transition starts or a gapless fresh handoff
+  begins, and is cleared on `play`, `stop(clearQueue: true)`, and when no
+  upcoming entry remains. The player does not verify content-key/entry
+  identity between the analyses and staged entry; the host is responsible
+  for pairing a plan with the matching outgoing/incoming entries.
+
 ## 10. Later milestones (not implemented)
 
-- **AutoMix planner implementation and player integration:** implement §9,
-  wire host-supplied analyses/plans into frame-scheduled `DabMixPlayer`
-  transitions, and cover every fallback reason from §9 with deterministic
-  tests while keeping configured crossfade as the baseline.
-- **Beat matching, EQ/filter sweeps, smart transitions:** still out of scope
-  until the planning layer and its fallback paths are implemented and proven;
-  any DSP/render-path work requires its own contract and validation.
+- **Beat matching, EQ/filter sweeps, smart transitions:** out of scope for
+  Milestone 3; any DSP/render-path work requires its own contract and
+  validation.
+- **Incoming start-offset or beat-phase planning:** current AutoMix plans only
+  the outgoing start and continuous duration; the incoming entry always starts
+  at frame 0.
 - **Automatic analysis from DabPlayer playback/streams:** would require a
   public PCM/chunk source decision; current analysis takes host-supplied
   `AnalysisAudio`.
@@ -590,20 +633,23 @@ public struct AutoMixPlanner: Sendable {
   API, or changing documented transition, timing, or loudness semantics,
   requires a major version bump.
 - Additive API whose defaults preserve existing behavior is a minor change;
-  fixes that do not alter the contract are patches. Adding the Milestone 2
-  analysis surface moved `DabMix.version` to `0.2.0`; implementing §9 is
-  expected to be an additive milestone (`0.3.0`).
+  fixes that do not alter the contract are patches. Milestone 2 analysis moved
+  `DabMix.version` to `0.2.0`; Milestone 3 AutoMix planning and plan
+  application move it to `0.3.0`.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 40 tests pass locally.
+- **Current test coverage:** 52 tests pass locally.
   - `CrossfadeTests` covers config clamping, equal-power curve values,
     monotonicity, and schedule/fallback planning.
   - `DabMixPlayerTests` covers the state machine, preload, preload-failure
     reporting (once per failed preload), transition events, framing schedules,
-    pause/resume/seek/stop, and volume with frame-level fake decks and bus.
+    pause/resume/seek/stop, volume, and AutoMix plan application/validation
+    (beat-aligned start/duration, suppression of short-track gapless preload,
+    mismatch/missed/fallback/stale plans falling back to configured scheduling,
+    and shorter-incoming clamping) with frame-level fake decks and bus.
   - `ManualRenderingTests` drives `DabMixPlayer` through an AVAudioEngine
     offline manual-rendering bus (`DabMixBus` test implementation) and checks
     rendered PCM samples for equal-power crossfade per frame, exact overlap
@@ -615,13 +661,19 @@ public struct AutoMixPlanner: Sendable {
     `DabMixer.renderOffline(frames:)`, using generated local FLAC fixtures. It
     checks rendered PCM samples for equal-power crossfade per frame, exact
     overlap boundaries, exact short-track gapless handoff on the real
-    `DabMixer`/`DabDeck` graph, and failed-preload fresh-start fallback with a
-    resolver that fails once, including the single `.preloadFailed` event.
+    `DabMixer`/`DabDeck` graph, failed-preload fresh-start fallback with a
+    resolver that fails once (including the single `.preloadFailed` event),
+    and a beat-aligned AutoMix plan applied to real rendered PCM.
   - `TrackAnalysisTests` covers silent-input confidence, synthetic 120 BPM
     click-track tempo/beat grid/cue points, major/minor triad key detection,
     energy curve and peak cue, deterministic results, cache reuse, cache key
     versioning, corrupt/stale cache rebuild, validation errors, and
     cancellation.
+  - `AutoMixPlannerTests` covers every fallback reason and priority,
+    confidence-threshold boundaries and clamping, the key compatibility table,
+    unsupported durations, beat candidate bounds/ordering, tie-breaking,
+    configured-duration clamping, playhead filtering, provenance, confidence,
+    and determinism.
 - **Unknown-duration fallback coverage:** the sample-level unknown-duration
   fallback check lives in the injected-bus `ManualRenderingTests`; the
   real-mixer tests cover crossfade, short-track handoff, and failed-preload
@@ -646,8 +698,14 @@ public struct AutoMixPlanner: Sendable {
   key detection is major/minor only, energy uses 250 ms windows, and there is no
   structural/modulation segmentation. All features are advisory and carry
   confidence.
-- **AutoMix contract status:** the Milestone 3 planning contract in §9 is
-  proposed and not implemented; no planner types are compiled yet and
-  `DabMixPlayer` has no plan-application API. Beat matching/EQ/smart DSP remain
-  future work, and beat-aligned AutoMix plans use continuous `1...12` second
-  durations while configured fallback stays whole-second.
+- **AutoMix planning and integration limits:** AutoMix plans only beat-aligned
+  equal-power start/duration and configured fallback; it does not do beat
+  matching, tempo sync, key shift, EQ/filter sweeps, energy shaping, or
+  incoming start-offset/beat-phase alignment. Plan duration can be continuous
+  seconds in `1...12`; configured fallback remains whole-second. The host must
+  supply matching analyses/plans and pair a plan with the matching
+  outgoing/incoming entries; the player validates plan versions and frame
+  timeline fit but not content-key identity. Stale, malformed, mismatched,
+  fallback, or already-started plans use the player's configured crossfade
+  semantics. Analysis/planning still do not run automatically from
+  `DabPlayer` playback/streams.
