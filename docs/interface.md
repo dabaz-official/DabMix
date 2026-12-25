@@ -2,10 +2,10 @@
 
 > **Status:** Milestone 1 (dual-deck crossfade) and Milestone 2 (offline
 > track analysis) are implemented against DabPlayer
-> `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. AutoMix planning comes next.
-> The project contract in [`AGENTS.md`](../AGENTS.md) is authoritative; this
-> document describes the public behavior and limits of the current
-> implementation.
+> `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. The Milestone 3 AutoMix planning
+> contract is drafted in §9 (planned API, not implemented yet). The project
+> contract in [`AGENTS.md`](../AGENTS.md) is authoritative; this document
+> describes the public behavior and limits of the current implementation.
 
 ## 1. Scope and boundary
 
@@ -20,7 +20,8 @@ DabMix owns:
 - one logical playback session for the host while two decks sound
 - offline deterministic track analysis: tempo/beat grid, key, energy, cue
   points, confidence, and an algorithm-versioned local cache
-- AutoMix planning in a later milestone
+- AutoMix planning policy as defined in §9 (contract drafted; implementation
+  follows in Milestone 3)
 
 DabMix does not own:
 
@@ -30,8 +31,8 @@ DabMix does not own:
 - any music-service or network client
 
 The host supplies `AudioEntry` values and configuration. DabMix never resolves
-host metadata or calls a service. Analysis caches, when added, may only be
-derived from audio content or caller-supplied identifiers.
+host metadata or calls a service. Analysis cache entries are derived only from
+audio content or caller-supplied identifiers (see §7).
 
 ## 2. DabPlayer dependency and public API used
 
@@ -422,33 +423,180 @@ public actor TrackAnalyzer {
 - Analysis in §7 is opt-in, off the main/audio threads, deterministic, cached
   locally by content key with the algorithm version, and cancellable; it never
   blocks playback start or runs on the render path.
+- AutoMix planning in §9 is proposed as pure value planning over completed
+  analyses; it must never run on the render path or invoke analysis itself.
 - Automated tests must not depend on the live network; injected sources, local
   fixtures, or local test servers are required.
 
-## 9. Later milestones (not implemented)
+## 9. AutoMix planning contract (Milestone 3 — proposed, not implemented)
 
-- **AutoMix planning:** consumes advisory analysis when confidence is
-  sufficient; missing or low-confidence tempo/key/energy falls back to the
-  configured crossfade. No public AutoMix planning API is committed yet.
-- **Beat matching, EQ/filter sweeps, smart transitions:** out of scope until
-  Milestone 1 crossfade and recovery paths are proven sample-accurate by
-  manual-rendering tests.
+This section is the agreed contract for Milestone 3. The planner types and
+methods below are planned public API and are **not compiled yet**; an additive
+implementation, player integration, and tests follow.
+
+The planner only decides whether a beat-aligned equal-power crossfade is
+appropriate and where it starts. It does not perform beat matching/tempo sync,
+key shifting, EQ/filter sweeps, energy shaping, or incoming start-offset
+selection. Configured crossfade fallback remains the guaranteed baseline.
+
+### Planned public API
+
+```swift
+public struct AutoMixConfiguration: Sendable, Equatable {
+    public static let defaultMinimumTempoConfidence = 0.5
+    public static let defaultMinimumKeyConfidence = 0.5
+    public static let defaultMinimumEnergyConfidence = 0.5
+
+    public var minimumTempoConfidence: Double
+    public var minimumKeyConfidence: Double
+    public var minimumEnergyConfidence: Double
+
+    public init(
+        minimumTempoConfidence: Double = AutoMixConfiguration.defaultMinimumTempoConfidence,
+        minimumKeyConfidence: Double = AutoMixConfiguration.defaultMinimumKeyConfidence,
+        minimumEnergyConfidence: Double = AutoMixConfiguration.defaultMinimumEnergyConfidence
+    )
+}
+
+public enum AutoMixStrategy: String, Codable, Sendable, Equatable {
+    case beatAlignedCrossfade
+    case configuredCrossfade
+}
+
+public enum AutoMixFallbackReason: String, Codable, Sendable, Equatable {
+    case missingOutgoingAnalysis
+    case missingIncomingAnalysis
+    case staleAnalysisVersion
+    case lowTempoConfidence
+    case lowKeyConfidence
+    case lowEnergyConfidence
+    case missingBeatGrid
+    case incompatibleKey
+    case unsupportedDuration
+    case noAlignedBeat
+}
+
+public struct AutoMixPlanningInput: Sendable, Equatable {
+    public var outgoingAnalysis: TrackAnalysis?
+    public var incomingAnalysis: TrackAnalysis?
+    public var outgoingDuration: TimeInterval
+    public var currentTime: TimeInterval
+    public var configuredCrossfadeSeconds: Int
+
+    public init(
+        outgoingAnalysis: TrackAnalysis? = nil,
+        incomingAnalysis: TrackAnalysis? = nil,
+        outgoingDuration: TimeInterval,
+        currentTime: TimeInterval = 0,
+        configuredCrossfadeSeconds: Int = DabMixConfiguration.defaultCrossfadeSeconds
+    )
+}
+
+public struct AutoMixPlan: Sendable, Equatable {
+    public let strategy: AutoMixStrategy
+    public let crossfadeSeconds: Int       // clamped configured fallback seconds
+    public let startTime: TimeInterval?    // outgoing timeline; nil on fallback
+    public let duration: TimeInterval?     // effective overlap; nil on fallback
+    public let confidence: Double          // 0...1; 0 on fallback
+    public let fallbackReason: AutoMixFallbackReason?
+    public let outgoingAlgorithmVersion: String?
+    public let incomingAlgorithmVersion: String?
+}
+
+public struct AutoMixPlanner: Sendable {
+    public init(configuration: AutoMixConfiguration = AutoMixConfiguration())
+    public func plan(_ input: AutoMixPlanningInput) -> AutoMixPlan
+}
+```
+
+### Planning rules
+
+- `AutoMixConfiguration` thresholds are stored clamped to `0...1`; non-finite
+  threshold input becomes `1` (strict). Thresholds affect only eligibility,
+  never cached analysis values.
+- Inputs are normalized deterministically: `configuredCrossfadeSeconds` uses
+  `DabMixConfiguration.clampCrossfadeSeconds` (`1...12`, default `6`);
+  `currentTime` is clamped to `>= 0` and non-finite current time is treated as
+  `0`; `outgoingDuration` must be finite and positive or planning falls back.
+- **Fallback priority** (first applicable rule decides the reason, so output
+  is deterministic):
+  1. missing outgoing analysis → `.missingOutgoingAnalysis`
+  2. missing incoming analysis → `.missingIncomingAnalysis`
+  3. either analysis `algorithmVersion != TrackAnalysisAlgorithm.version` →
+     `.staleAnalysisVersion`
+  4. either tempo confidence below `minimumTempoConfidence` →
+     `.lowTempoConfidence`
+  5. either key confidence below `minimumKeyConfidence` →
+     `.lowKeyConfidence`
+  6. either energy confidence below `minimumEnergyConfidence` →
+     `.lowEnergyConfidence`
+  7. either analysis has an empty beat grid → `.missingBeatGrid`
+  8. key pair is not compatible per the table below → `.incompatibleKey`
+  9. outgoing duration is not finite or not positive → `.unsupportedDuration`
+  10. no eligible outgoing beat can produce a fade ending at track end →
+      `.noAlignedBeat`
+- **Key compatibility table:**
+  - same tonic (same or parallel mode) is compatible;
+  - relative major/minor is compatible: major tonic is
+    `(minorTonic + 3) mod 12` (for example C major with A minor);
+  - same-mode keys whose tonics differ by `±5` or `±7` semitones (perfect
+    fourth/fifth) are compatible;
+  - all other pairs are incompatible and fall back to configured crossfade.
+- **Beat-aligned plan:** eligible outgoing beat times are finite values with
+  `beatTime >= max(0, currentTime)` and effective overlap
+  `outgoingDuration - beatTime` inside `1...12` seconds. The candidate closest
+  to `outgoingDuration - configuredCrossfadeSeconds` wins; ties choose the
+  later candidate. An accepted plan has:
+  - `strategy == .beatAlignedCrossfade`
+  - `startTime == beatTime`
+  - `duration == outgoingDuration - beatTime` (continuous seconds in `1...12`)
+  - `confidence ==` minimum of the six feature confidences (tempo, key, and
+    energy for both analyses)
+  - `fallbackReason == nil`
+- **Configured fallback plan:** when any rule above triggers, the plan has
+  `strategy == .configuredCrossfade`, `startTime == nil`, `duration == nil`,
+  `confidence == 0`, the clamped `crossfadeSeconds`, the first matching
+  `fallbackReason`, and analysis version provenance when available. The host
+  must use the existing configured crossfade scheduling/fallback semantics
+  (short/unknown/failed behavior remains unchanged); the planner never cuts
+  playback or invents a degraded smart transition.
+- **Duration semantics:** configured fallback crossfade keeps whole seconds
+  `1...12`. A beat-aligned AutoMix plan has an explicit continuous effective
+  duration inside `1...12` derived from the chosen outgoing beat to the
+  natural track end; it is neither rounded to a whole second nor allowed to
+  start/end outside the track.
+- **Behavior boundaries:** incoming entries still start at their first frame,
+  gain curves remain equal-power, and plan application must preserve the
+  single logical session and existing transition events. Planning is pure and
+  deterministic; it performs no I/O, decoding, analysis invocation, cache
+  access, or network calls.
+
+## 10. Later milestones (not implemented)
+
+- **AutoMix planner implementation and player integration:** implement §9,
+  wire host-supplied analyses/plans into frame-scheduled `DabMixPlayer`
+  transitions, and cover every fallback reason from §9 with deterministic
+  tests while keeping configured crossfade as the baseline.
+- **Beat matching, EQ/filter sweeps, smart transitions:** still out of scope
+  until the planning layer and its fallback paths are implemented and proven;
+  any DSP/render-path work requires its own contract and validation.
 - **Automatic analysis from DabPlayer playback/streams:** would require a
   public PCM/chunk source decision; current analysis takes host-supplied
   `AnalysisAudio`.
 
-## 10. Versioning
+## 11. Versioning
 
 - Semver applies to SwiftPM source compatibility. Removing or renaming public
   API, or changing documented transition, timing, or loudness semantics,
   requires a major version bump.
 - Additive API whose defaults preserve existing behavior is a minor change;
   fixes that do not alter the contract are patches. Adding the Milestone 2
-  analysis surface moves `DabMix.version` to `0.2.0`.
+  analysis surface moved `DabMix.version` to `0.2.0`; implementing §9 is
+  expected to be an additive milestone (`0.3.0`).
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
-## 11. Test coverage and known limits
+## 12. Test coverage and known limits
 
 - **Current test coverage:** 40 tests pass locally.
   - `CrossfadeTests` covers config clamping, equal-power curve values,
@@ -497,4 +645,9 @@ public actor TrackAnalyzer {
 - **Analysis algorithm limits:** tempo search is bounded to `80...180` BPM,
   key detection is major/minor only, energy uses 250 ms windows, and there is no
   structural/modulation segmentation. All features are advisory and carry
-  confidence; AutoMix threshold/fallback policy is still a later milestone.
+  confidence.
+- **AutoMix contract status:** the Milestone 3 planning contract in §9 is
+  proposed and not implemented; no planner types are compiled yet and
+  `DabMixPlayer` has no plan-application API. Beat matching/EQ/smart DSP remain
+  future work, and beat-aligned AutoMix plans use continuous `1...12` second
+  durations while configured fallback stays whole-second.

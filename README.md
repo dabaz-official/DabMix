@@ -4,9 +4,10 @@ A Swift package on top of [DabPlayer](https://github.com/dabaz-official/DabPlaye
 for transitions between tracks on iOS and macOS.
 
 > **Status:** Milestone 1 (dual-deck crossfade) and Milestone 2 (offline track
-> analysis with a versioned local cache) are implemented. AutoMix transition
-> planning comes next. See [`docs/interface.md`](docs/interface.md) for the
-> public contract.
+> analysis with a versioned local cache) are implemented. The Milestone 3
+> AutoMix planning contract and ADR 0003 are drafted; planner implementation
+> and player integration are next. See [`docs/interface.md`](docs/interface.md)
+> for the public contract.
 
 ## Scope
 
@@ -53,3 +54,5 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
   — architecture decision for the dual-deck crossfade engine
 - [`docs/adr/0002-track-analysis-boundary-and-cache.md`](docs/adr/0002-track-analysis-boundary-and-cache.md)
   — architecture decision for analysis input, deterministic features, and cache
+- [`docs/adr/0003-automix-planning-contract.md`](docs/adr/0003-automix-planning-contract.md)
+  — proposed architecture decision for AutoMix planning and fallback
