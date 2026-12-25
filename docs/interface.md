@@ -1,10 +1,11 @@
 # DabMix Interface Contract
 
-> **Status:** Milestone 1 (dual-deck crossfade) is implemented against
-> DabPlayer `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. Track analysis and
-> AutoMix planning are not implemented yet. The project contract in
-> [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
-> public behavior and limits of the current implementation.
+> **Status:** Milestone 1 (dual-deck crossfade) and Milestone 2 (offline
+> track analysis) are implemented against DabPlayer
+> `56a78c0ef3cb9c682639ae0ac74b77296f0e0db1`. AutoMix planning comes next.
+> The project contract in [`AGENTS.md`](../AGENTS.md) is authoritative; this
+> document describes the public behavior and limits of the current
+> implementation.
 
 ## 1. Scope and boundary
 
@@ -17,7 +18,9 @@ DabMix owns:
 - dual-deck scheduling and preloading the upcoming entry on an inactive deck
 - crossfade timing, curves, frame-accurate handoff, and transition events
 - one logical playback session for the host while two decks sound
-- track analysis and AutoMix planning in later milestones
+- offline deterministic track analysis: tempo/beat grid, key, energy, cue
+  points, confidence, and an algorithm-versioned local cache
+- AutoMix planning in a later milestone
 
 DabMix does not own:
 
@@ -61,7 +64,7 @@ Events are delivered in order on the main actor.
 
 ```swift
 public enum DabMix {
-    public static let version = "0.1.0"
+    public static let version = "0.2.0"
 }
 
 public struct DabMixConfiguration: Sendable, Equatable {
@@ -260,7 +263,151 @@ public final class DabMixPlayer {
 - `clock()` returns the active deck's `PlayerClock`; it returns `nil` when no
   deck is active.
 
-## 7. Real-time and concurrency rules
+## 7. Track analysis
+
+Track analysis is an opt-in offline facility and is independent of playback:
+`DabMixPlayer` never starts analysis during `play`, preload, the tick task, or
+audio rendering. The host supplies decoded, normalized mono PCM and a stable
+content key; DabMix does not decode, stream, resample, fetch metadata, or call
+a music service. Analysis results are advisory input with per-feature
+confidence, not ground truth.
+
+### Public API
+
+```swift
+public enum TrackAnalysisAlgorithm {
+    public static let version = "1"
+}
+
+public enum PitchClass: Int, Codable, Sendable, Equatable, CaseIterable {
+    case c = 0, cSharp, d, dSharp, e, f, fSharp, g, gSharp, a, aSharp, b
+}
+
+public enum KeyMode: String, Codable, Sendable, Equatable {
+    case major
+    case minor
+}
+
+public struct TempoEstimate: Codable, Sendable, Equatable {
+    public let bpm: Double            // 0 when no tempo was found
+    public let confidence: Double     // 0...1
+    public let beatTimes: [TimeInterval]
+}
+
+public struct KeyEstimate: Codable, Sendable, Equatable {
+    public let tonic: PitchClass
+    public let mode: KeyMode
+    public let confidence: Double     // 0...1
+}
+
+public struct EnergySample: Codable, Sendable, Equatable {
+    public let time: TimeInterval
+    public let rms: Float
+}
+
+public struct EnergyEstimate: Codable, Sendable, Equatable {
+    public let averageRMS: Float
+    public let peak: Float
+    public let confidence: Double     // 0...1
+    public let samples: [EnergySample]
+}
+
+public enum CuePointKind: String, Codable, Sendable, Equatable {
+    case firstBeat, lastBeat, energyPeak
+}
+
+public struct CuePoint: Codable, Sendable, Equatable {
+    public let kind: CuePointKind
+    public let time: TimeInterval
+    public let confidence: Double
+}
+
+public struct TrackAnalysis: Codable, Sendable, Equatable {
+    public let algorithmVersion: String
+    public let contentKey: String
+    public let duration: TimeInterval
+    public let sampleRate: Double
+    public let tempo: TempoEstimate
+    public let key: KeyEstimate
+    public let energy: EnergyEstimate
+    public let cuePoints: [CuePoint]
+    public var overallConfidence: Double { get } // min of the three confidences
+}
+
+public struct AnalysisAudio: Sendable, Equatable {
+    public let sampleRate: Double
+    public let samples: [Float]
+    public init(sampleRate: Double, samples: [Float])
+    public var frameCount: Int { get }
+    public var duration: TimeInterval { get }
+}
+
+public struct TrackAnalysisError: Error, Sendable, Equatable, LocalizedError {
+    public enum Code: Sendable, Equatable {
+        case emptyContentKey, emptyAudio, invalidSampleRate, nonFiniteSample
+    }
+    public let code: Code
+    public let message: String
+}
+
+public actor TrackAnalyzer {
+    public init(cacheDirectory: URL? = nil)
+    public func analyze(
+        contentKey: String,
+        audio: AnalysisAudio
+    ) async throws -> TrackAnalysis
+    public func cachedAnalysis(for contentKey: String) -> TrackAnalysis?
+    public func removeCachedAnalysis(for contentKey: String)
+}
+```
+
+### Behavior and limits
+
+- **Input validation:** `contentKey` must be non-empty; `sampleRate` must be
+  finite and positive; samples must be non-empty and all finite. Violations
+  throw `TrackAnalysisError` with the corresponding `Code`. Input is validated
+  when analysis runs on a cache miss; a cache hit returns the cached result for
+  the content key without inspecting `audio`.
+- **Tempo and beat grid:** 10 ms RMS onset envelope and normalized
+  autocorrelation in the `80...180` BPM search range; beat phase is selected by
+  maximizing onset strength on the periodic grid. `bpm == 0`, empty
+  `beatTimes`, and confidence `0` indicate no periodic tempo was measurable.
+  Tempo is advisory and constrained to that BPM range; octave ambiguity outside
+  the search range is resolved only within the range.
+- **Key:** 4096-point Hann-windowed FFT chroma over 55...2000 Hz, using up to
+  256 evenly selected windows, correlated against Krumhansl major/minor
+  profiles. Confidence is the clamped correlation scaled by window coverage;
+  all-zero confidence means no tonal content was measured (default C major).
+  Only major/minor key estimation is provided; modulation/key-change tracking
+  is not.
+- **Energy:** whole-input RMS and peak amplitude plus non-overlapping 250 ms
+  RMS windows (`EnergySample.time` is the window start). Energy confidence is
+  `min(1, duration / 0.25)`.
+- **Cue points:** first beat, last beat (only when tempo confidence is positive),
+  and the highest-energy window, sorted by time then kind. No structural
+  segmentation or intro/outro classifier is provided.
+- **Overall confidence:** conservative minimum of tempo, key, and energy
+  confidences. Consumers must still inspect individual features and apply
+  their own thresholds; AutoMix fallback rules are not implemented in this
+  milestone.
+- **Cache:** derived JSON is stored under `Caches/DabMix/Analysis` by default or
+  in the injected `cacheDirectory`. The cache filename is the SHA-256 of
+  `algorithmVersion + contentKey`; stored payloads are verified to match both
+  before use. Missing, corrupt, mismatched, or stale-version entries are
+  treated as misses and rebuilt. Writes are atomic and cache I/O failures do
+  not fail analysis. Cache entries contain only the analysis value, never
+  audio, URLs, or service metadata. `removeCachedAnalysis(for:)` removes the
+  current-version entry.
+- **Concurrency and cancellation:** `TrackAnalyzer` is an actor for cache
+  coordination; CPU analysis runs in a detached utility task and checks
+  cooperative cancellation, throwing `CancellationError` when cancelled.
+  Analysis is never on the playback or audio render path.
+- **Current integration boundary:** the host supplies decoded mono PCM; no
+  public DabPlayer PCM/decode-to-analysis provider exists yet, so automatic
+  analysis of the actively playing/streaming entry is not included in this
+  milestone.
+
+## 8. Real-time and concurrency rules
 
 - `DabMixPlayer` and `DabMixPlayerDelegate` are main-actor isolated; callbacks
   and state updates are ordered on the main actor.
@@ -272,38 +419,38 @@ public final class DabMixPlayer {
   preload, installs the transition schedule/envelopes ahead of the boundary,
   notices completion at the shared bus frame, and is cancelled on stop/end/
   deinit.
+- Analysis in §7 is opt-in, off the main/audio threads, deterministic, cached
+  locally by content key with the algorithm version, and cancellable; it never
+  blocks playback start or runs on the render path.
 - Automated tests must not depend on the live network; injected sources, local
   fixtures, or local test servers are required.
-- Future analysis work must be cancellable, deterministic, cached locally by
-  content key, never block playback start indefinitely, and never run on the
-  render path.
 
-## 8. Later milestones (not implemented)
+## 9. Later milestones (not implemented)
 
-- **Track analysis:** deterministic per input, confidence recorded, cached by
-  audio content or caller-supplied key, algorithm version included in the cache
-  key, stale caches rebuildable, advisory rather than ground truth.
-- **AutoMix planning:** uses analysis when confidence is sufficient; missing or
-  low-confidence analysis falls back to the configured crossfade.
+- **AutoMix planning:** consumes advisory analysis when confidence is
+  sufficient; missing or low-confidence tempo/key/energy falls back to the
+  configured crossfade. No public AutoMix planning API is committed yet.
 - **Beat matching, EQ/filter sweeps, smart transitions:** out of scope until
   Milestone 1 crossfade and recovery paths are proven sample-accurate by
   manual-rendering tests.
+- **Automatic analysis from DabPlayer playback/streams:** would require a
+  public PCM/chunk source decision; current analysis takes host-supplied
+  `AnalysisAudio`.
 
-No public analysis or AutoMix API is committed yet.
-
-## 9. Versioning
+## 10. Versioning
 
 - Semver applies to SwiftPM source compatibility. Removing or renaming public
   API, or changing documented transition, timing, or loudness semantics,
   requires a major version bump.
 - Additive API whose defaults preserve existing behavior is a minor change;
-  fixes that do not alter the contract are patches.
+  fixes that do not alter the contract are patches. Adding the Milestone 2
+  analysis surface moves `DabMix.version` to `0.2.0`.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
-## 10. Test coverage and known limits
+## 11. Test coverage and known limits
 
-- **Current test coverage:** 33 tests pass locally.
+- **Current test coverage:** 40 tests pass locally.
   - `CrossfadeTests` covers config clamping, equal-power curve values,
     monotonicity, and schedule/fallback planning.
   - `DabMixPlayerTests` covers the state machine, preload, preload-failure
@@ -322,6 +469,11 @@ No public analysis or AutoMix API is committed yet.
     overlap boundaries, exact short-track gapless handoff on the real
     `DabMixer`/`DabDeck` graph, and failed-preload fresh-start fallback with a
     resolver that fails once, including the single `.preloadFailed` event.
+  - `TrackAnalysisTests` covers silent-input confidence, synthetic 120 BPM
+    click-track tempo/beat grid/cue points, major/minor triad key detection,
+    energy curve and peak cue, deterministic results, cache reuse, cache key
+    versioning, corrupt/stale cache rebuild, validation errors, and
+    cancellation.
 - **Unknown-duration fallback coverage:** the sample-level unknown-duration
   fallback check lives in the injected-bus `ManualRenderingTests`; the
   real-mixer tests cover crossfade, short-track handoff, and failed-preload
@@ -339,3 +491,10 @@ No public analysis or AutoMix API is committed yet.
   "crossfade now" command in this milestone.
 - **Seek during transition:** seeking cancels the transition rather than
   seeking both decks together; hosts must treat the transition as ended.
+- **Analysis input boundary:** the host must supply decoded mono PCM and a
+  stable content key; automatic analysis of active `DabPlayer` playback/streams
+  waits for a public PCM/chunk provider decision.
+- **Analysis algorithm limits:** tempo search is bounded to `80...180` BPM,
+  key detection is major/minor only, energy uses 250 ms windows, and there is no
+  structural/modulation segmentation. All features are advisory and carry
+  confidence; AutoMix threshold/fallback policy is still a later milestone.

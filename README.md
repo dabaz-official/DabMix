@@ -3,10 +3,10 @@
 A Swift package on top of [DabPlayer](https://github.com/dabaz-official/DabPlayer)
 for transitions between tracks on iOS and macOS.
 
-> **Status:** Milestone 1 dual-deck crossfade is implemented. The package
-> currently owns the two-deck crossfade engine and transition scheduler; track
-> analysis and AutoMix transition planning come next. See
-> [`docs/interface.md`](docs/interface.md) for the public contract.
+> **Status:** Milestone 1 (dual-deck crossfade) and Milestone 2 (offline track
+> analysis with a versioned local cache) are implemented. AutoMix transition
+> planning comes next. See [`docs/interface.md`](docs/interface.md) for the
+> public contract.
 
 ## Scope
 
@@ -15,7 +15,8 @@ DabMix owns:
 - dual-deck scheduling and preloaded handoff between the current and next entry
 - crossfade transitions with a variable duration in whole seconds
   (1–12, default 6) and loudness-smooth curves
-- track analysis: tempo/beat grid, key, energy, cue points, and local cache
+- track analysis: tempo/beat grid, key, energy, cue points, confidence, and
+  local algorithm-versioned cache (host-supplied mono PCM input)
 - AutoMix transition planning with graceful fallback to crossfade
 
 DabMix deliberately does not own:
@@ -50,3 +51,5 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
   behavior, fallback rules, and known limits
 - [`docs/adr/0001-dual-deck-crossfade.md`](docs/adr/0001-dual-deck-crossfade.md)
   — architecture decision for the dual-deck crossfade engine
+- [`docs/adr/0002-track-analysis-boundary-and-cache.md`](docs/adr/0002-track-analysis-boundary-and-cache.md)
+  — architecture decision for analysis input, deterministic features, and cache
