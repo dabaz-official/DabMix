@@ -1,5 +1,6 @@
 import Accelerate
 import CryptoKit
+import DabPlayer
 import Foundation
 
 /// Deterministic, cancellable local track analyzer.
@@ -85,6 +86,70 @@ public actor TrackAnalyzer {
         return analysis
     }
 
+    /// Analyzes decoded PCM chunks supplied by a `DabPCMReader`.
+    ///
+    /// The analyzer takes ownership of the reader for the call: it consumes
+    /// chunks in order until EOF or cancels the reader on cache hit, error, or
+    /// completion. Chunks must begin at entry media frame `0`, be contiguous,
+    /// use one positive finite sample rate, and have equal-length planar
+    /// stereo channels when stereo; stereo chunks are downmixed by averaging
+    /// left and right. Partial readers (for example a late-attached history
+    /// window starting after frame `0`) are rejected with
+    /// ``TrackAnalysisError/Code/invalidReaderAudio``; reader failures
+    /// (`DabPCMReaderError`) propagate unchanged. Task cancellation cancels
+    /// the reader and throws `CancellationError`.
+    public func analyze(
+        contentKey: String,
+        reader: DabPCMReader
+    ) async throws -> TrackAnalysis {
+        defer { reader.cancel() }
+        try Task.checkCancellation()
+        guard !contentKey.isEmpty else {
+            throw TrackAnalysisError(
+                code: .emptyContentKey,
+                message: "Track analysis requires a non-empty content key"
+            )
+        }
+        if let cached = loadCachedAnalysis(contentKey: contentKey) {
+            return cached
+        }
+        var accumulator = AnalysisChunkAccumulator()
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try await reader.nextChunk() else { break }
+            try Task.checkCancellation()
+            try accumulator.append(chunk)
+        }
+        try Task.checkCancellation()
+        let audio = try accumulator.finish()
+        return try await analyze(contentKey: contentKey, audio: audio)
+    }
+
+    /// Internal chunk-array entry point used by tests to verify reader chunk
+    /// validation without constructing a live reader.
+    func analyze(
+        contentKey: String,
+        chunks: [DabPCMChunk]
+    ) async throws -> TrackAnalysis {
+        try Task.checkCancellation()
+        guard !contentKey.isEmpty else {
+            throw TrackAnalysisError(
+                code: .emptyContentKey,
+                message: "Track analysis requires a non-empty content key"
+            )
+        }
+        if let cached = loadCachedAnalysis(contentKey: contentKey) {
+            return cached
+        }
+        var accumulator = AnalysisChunkAccumulator()
+        for chunk in chunks {
+            try Task.checkCancellation()
+            try accumulator.append(chunk)
+        }
+        let audio = try accumulator.finish()
+        return try await analyze(contentKey: contentKey, audio: audio)
+    }
+
     private func loadCachedAnalysis(contentKey: String) -> TrackAnalysis? {
         let url = AnalysisCacheNaming.fileURL(
             directory: cacheDirectory,
@@ -148,6 +213,78 @@ enum AnalysisCacheNaming {
         let digest = SHA256.hash(data: Data(key.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent("\(hex).json", isDirectory: false)
+    }
+}
+
+private struct AnalysisChunkAccumulator {
+    private var samples: [Float] = []
+    private var sampleRate: Double?
+    private var nextStartFrame: Int64 = 0
+    private var receivedChunk = false
+
+    mutating func append(_ chunk: DabPCMChunk) throws {
+        guard chunk.sampleRate.isFinite, chunk.sampleRate > 0 else {
+            throw TrackAnalysisError(
+                code: .invalidReaderAudio,
+                message: "PCM chunk has an invalid sample rate"
+            )
+        }
+        if let sampleRate {
+            guard chunk.sampleRate == sampleRate else {
+                throw TrackAnalysisError(
+                    code: .invalidReaderAudio,
+                    message: "PCM chunk sample rate changed within one reader stream"
+                )
+            }
+        } else {
+            sampleRate = chunk.sampleRate
+        }
+        guard !chunk.left.isEmpty else {
+            throw TrackAnalysisError(
+                code: .invalidReaderAudio,
+                message: "PCM chunk must contain at least one frame"
+            )
+        }
+        if let right = chunk.right {
+            guard right.count == chunk.left.count else {
+                throw TrackAnalysisError(
+                    code: .invalidReaderAudio,
+                    message: "PCM stereo chunk channels have different lengths"
+                )
+            }
+        }
+        guard chunk.startFrame == nextStartFrame else {
+            if !receivedChunk, chunk.startFrame != 0 {
+                throw TrackAnalysisError(
+                    code: .invalidReaderAudio,
+                    message: "PCM reader must begin at entry frame 0 (started at \(chunk.startFrame))"
+                )
+            }
+            throw TrackAnalysisError(
+                code: .invalidReaderAudio,
+                message: "PCM chunk timeline is not contiguous (expected frame \(nextStartFrame), got \(chunk.startFrame))"
+            )
+        }
+        if let right = chunk.right {
+            samples.reserveCapacity(samples.count + chunk.left.count)
+            for index in 0..<chunk.left.count {
+                samples.append((chunk.left[index] + right[index]) * 0.5)
+            }
+        } else {
+            samples.append(contentsOf: chunk.left)
+        }
+        nextStartFrame += Int64(chunk.left.count)
+        receivedChunk = true
+    }
+
+    mutating func finish() throws -> AnalysisAudio {
+        guard receivedChunk, let sampleRate else {
+            throw TrackAnalysisError(
+                code: .emptyAudio,
+                message: "Analysis requires at least one audio sample"
+            )
+        }
+        return AnalysisAudio(sampleRate: sampleRate, samples: samples)
     }
 }
 
@@ -248,6 +385,7 @@ private enum AnalysisEngine {
                 message: "Analysis requires at least one audio sample"
             )
         }
+
         for (index, sample) in samples.enumerated() {
             if !sample.isFinite {
                 throw TrackAnalysisError(

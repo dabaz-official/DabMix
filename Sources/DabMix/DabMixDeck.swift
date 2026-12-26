@@ -43,6 +43,19 @@ protocol DabMixBus: AnyObject {
     var renderedFrames: Int64 { get }
     var sampleRate: Double { get }
     func makeDeck(id: String) -> (any DabMixDeck)?
+    func makePCMReader(
+        for entry: AudioEntry,
+        options: DabPCMReaderOptions
+    ) -> DabPCMReader
+}
+
+extension DabMixBus {
+    func makePCMReader(
+        for entry: AudioEntry,
+        options: DabPCMReaderOptions
+    ) -> DabPCMReader {
+        DabPCMReader.open(entry: entry, options: options)
+    }
 }
 
 /// Production bus: one `DabMixer` and its shared output mix graph.
@@ -79,6 +92,13 @@ final class DabMixerBus: DabMixBus, DabMixerDelegate {
         let adapter = DabMixerDeck(deck: deck)
         adapters[id] = adapter
         return adapter
+    }
+
+    func makePCMReader(
+        for entry: AudioEntry,
+        options: DabPCMReaderOptions
+    ) -> DabPCMReader {
+        mixer.makePCMReader(for: entry, options: options)
     }
 
     func dabMixer(_ mixer: DabMixer, deckID: DeckID, didEmit event: DeckEvent) {

@@ -2,10 +2,11 @@
 
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
 > analysis), Milestone 3 (AutoMix planning and frame-scheduled player
-> integration), and Milestone 4A (beat-matched crossfade with per-deck
-> pitch-preserving rate) are implemented against DabPlayer
-> `401dd8f1dd362e8654fae22dc198de13f6e2fa29`. EQ/filter sweeps and other
-> smart DSP (Milestone 4B) remain future work. The project contract in
+> integration), Milestone 4A (beat-matched crossfade with per-deck
+> pitch-preserving rate), and optional PCM-reader analysis input are
+> implemented against DabPlayer
+> `6740e5ce1a99c2c19cff12f2f57f7d2d998ce651`. EQ/filter sweeps and other smart
+> DSP (Milestone 4B) remain future work. The project contract in
 > [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
 > public behavior and limits of the current implementation.
 
@@ -42,7 +43,7 @@ audio content or caller-supplied identifiers (see §7).
 
 ## 2. DabPlayer dependency and public API used
 
-DabPlayer pin: `401dd8f1dd362e8654fae22dc198de13f6e2fa29` (recorded in
+DabPlayer pin: `6740e5ce1a99c2c19cff12f2f57f7d2d998ce651` (recorded in
 `Package.swift`, `Package.resolved`, and `AGENTS.md`).
 
 DabMix uses the additive public multi-deck surface from DabPlayer:
@@ -57,6 +58,10 @@ DabMix uses the additive public multi-deck surface from DabPlayer:
 - `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
   `DabMixerRenderingError`, and `DabMixer.renderOffline(frames:)` for
   deterministic offline manual-rendering tests
+- optional decoded-PCM analysis input:
+  `DabPCMReader`, `DabPCMReaderOptions`, `DabPCMChannelLayout`,
+  `DabPCMChunk`, `DabPCMReaderError`, and `DabMixer.makePCMReader(for:options:)`
+  for active/prefetched attachment or standalone decode
 - core types `AudioEntry`, `AudioSource`, `ResolveReason`/resolvers,
   `PlayerState`, `PlayerProgress`, `PlayerClock`, `PlayerError`, and
   `DabPlayerConfiguration`
@@ -76,7 +81,7 @@ Events are delivered in order on the main actor.
 
 ```swift
 public enum DabMix {
-    public static let version = "0.4.0"
+    public static let version = "0.5.0"
 }
 
 public struct DabMixConfiguration: Sendable, Equatable {
@@ -173,8 +178,22 @@ public final class DabMixPlayer {
     public func seek(to time: TimeInterval)
 
     public func clock() -> PlayerClock?
+
+    /// Creates an optional decoded PCM reader for `entry` off the render path.
+    public func makePCMReader(
+        for entry: AudioEntry,
+        options: DabPCMReaderOptions = DabPCMReaderOptions()
+    ) -> DabPCMReader
 }
 ```
+
+For `makePCMReader(for:options:)`, entries matching the player's active or
+prefetched/loading/ready/paused/buffering shared-mixer deck attach to that
+producer's decoded PCM hub without opening another resolver/network/decoder
+path; any other entry falls back to `DabPCMReader.open` (independent standalone
+decode). Reading or cancelling a reader never changes playback state, queue,
+rate, gain, ring consumption, or events. See §7 and DabPlayer's interface for
+chunk/backpressure semantics.
 
 ## 4. Playback, preloading, and logical session
 
@@ -287,10 +306,11 @@ public final class DabMixPlayer {
 
 Track analysis is an opt-in offline facility and is independent of playback:
 `DabMixPlayer` never starts analysis during `play`, preload, the tick task, or
-audio rendering. The host supplies decoded, normalized mono PCM and a stable
-content key; DabMix does not decode, stream, resample, fetch metadata, or call
-a music service. Analysis results are advisory input with per-feature
-confidence, not ground truth.
+audio rendering. The host supplies a stable content key and either decoded,
+normalized mono PCM (`AnalysisAudio`) or an optional `DabPCMReader` from
+DabPlayer; DabMix does not decode, stream, resample, fetch metadata, or call a
+music service. Analysis results are advisory input with per-feature confidence,
+not ground truth.
 
 ### Public API
 
@@ -365,6 +385,7 @@ public struct AnalysisAudio: Sendable, Equatable {
 public struct TrackAnalysisError: Error, Sendable, Equatable, LocalizedError {
     public enum Code: Sendable, Equatable {
         case emptyContentKey, emptyAudio, invalidSampleRate, nonFiniteSample
+        case invalidReaderAudio
     }
     public let code: Code
     public let message: String
@@ -375,6 +396,10 @@ public actor TrackAnalyzer {
     public func analyze(
         contentKey: String,
         audio: AnalysisAudio
+    ) async throws -> TrackAnalysis
+    public func analyze(
+        contentKey: String,
+        reader: DabPCMReader
     ) async throws -> TrackAnalysis
     public func cachedAnalysis(for contentKey: String) -> TrackAnalysis?
     public func removeCachedAnalysis(for contentKey: String)
@@ -388,6 +413,24 @@ public actor TrackAnalyzer {
   throw `TrackAnalysisError` with the corresponding `Code`. Input is validated
   when analysis runs on a cache miss; a cache hit returns the cached result for
   the content key without inspecting `audio`.
+- **PCM reader input:** `analyze(contentKey:reader:)` consumes the reader as
+  its single logical consumer and owns/cancels it for the call (cache hits,
+  completion, and errors cancel the reader). Chunks must begin at entry media
+  frame `0`, be strictly contiguous, use one positive finite sample rate,
+  contain at least one frame, and have equal-length stereo channels; stereo
+  chunks are downmixed by averaging left and right, then accumulated to mono
+  at the chunk sample rate. Malformed, gapped, inconsistent, or partial input
+  (for example a late-attached history window starting after frame `0`) throws
+  `TrackAnalysisError(.invalidReaderAudio)` rather than caching partial
+  analysis. `DabPCMReaderError` values (resolver/network/decode/backpressure/
+  sourceInterrupted/etc.) propagate unchanged. Task cancellation cancels the
+  reader and throws `CancellationError`. Externally cancelling the reader
+  concurrently with analysis is unsupported because cancellation and EOF are
+  both surfaced as `nextChunk() == nil`; cancel the analysis task or let the
+  analyzer own the reader. Reader options are host-chosen; attached readers
+  have bounded playback-history/queue behavior documented by DabPlayer and may
+  fail with `.bufferOverflow` if the consumer is too slow for the chosen
+  `maximumBufferedFrames`.
 - **Tempo and beat grid:** 10 ms RMS onset envelope and normalized
   autocorrelation in the `80...180` BPM search range; beat phase is selected by
   maximizing onset strength on the periodic grid. `bpm == 0`, empty
@@ -422,22 +465,23 @@ public actor TrackAnalyzer {
   coordination; CPU analysis runs in a detached utility task and checks
   cooperative cancellation, throwing `CancellationError` when cancelled.
   Analysis is never on the playback or audio render path.
-- **Current integration boundary:** the host supplies decoded mono PCM; no
-  public DabPlayer PCM/decode-to-analysis provider exists yet, so automatic
-  analysis of the actively playing/streaming entry is not included in this
-  milestone.
+- **Current integration boundary:** analysis accepts either host-supplied
+  complete mono PCM (`AnalysisAudio`) or a `DabPCMReader` from DabPlayer
+  (`DabMixPlayer.makePCMReader` / `DabPlayer` / `DabMixer` factories or
+  `DabPCMReader.open`). No analysis runs automatically; the host explicitly
+  invokes it.
 - **Product integration decision (2026-12-26):** DabMusic will not add a
-  second decoder for analysis. The long-term direction is an additive,
-  optional, service-agnostic DabPlayer public decoded-PCM chunk
-  provider/reader (covering local, remote, streaming, playing, and prefetched
-  `AudioEntry` sources with mono/stereo Float32, sample rate, frame count,
-  position/timestamp, cancellation/backpressure, and safe off-render
-  consumption, without changing resolver/preload semantics). Until that
-  interface and pin exist, DabMusic keeps AutoMix disabled; `TrackAnalyzer`
-  and the planners remain available for host-supplied inputs, and absent
-  analysis always falls back to the configured crossfade. `contentKey` stays
-  host-supplied (for example song ID plus quality/version, or a local file
-  identifier).
+  second decoder for analysis. DabPlayer `6740e5c` now provides the optional
+  public decoded-PCM `DabPCMReader` capability (chunk layout, timeline/trim,
+  attached active/prefetch reuse, standalone decode, cancellation/backpressure
+  semantics, ADR 0005); DabMix exposes `DabMixPlayer.makePCMReader` and
+  `TrackAnalyzer.analyze(contentKey:reader:)` to consume it. DabMusic may
+  enable AutoMix when ready; until then crossfade works unchanged and absent
+  analysis falls back to configured crossfade. `contentKey` stays host-supplied
+  (for example song ID plus quality/version, or a local file identifier);
+  reader/provider limits (bounded history/queue, slow attached reader
+  `.bufferOverflow`, standalone independent decode, unknown-duration stream
+  needing cancellation/end) remain documented in DabPlayer and §12.
 
 ## 8. Real-time and concurrency rules
 
@@ -650,9 +694,12 @@ public struct AutoMixPlanner: Sendable {
   plans start on outgoing beats; 4A beat matching aligns beat pairs through
   the incoming rate and computed start while incoming always starts at frame
   0. Skipping incoming intro/offset selection remains future work.
-- **Automatic analysis from DabPlayer playback/streams:** would require a
-  public PCM/chunk source decision; current analysis takes host-supplied
-  `AnalysisAudio`.
+- **Automatic analysis invocation:** DabPlayer now provides optional
+  `DabPCMReader` PCM chunks, but DabMix never starts analysis automatically on
+  `play`/preload/tick/render. The host opts in by creating a reader and calling
+  `TrackAnalyzer`; long-track/live-stream analysis currently accumulates
+  complete mono PCM (future streaming analyzer can change that without
+  changing the reader boundary).
 
 ## 11. Versioning
 
@@ -663,13 +710,15 @@ public struct AutoMixPlanner: Sendable {
   fixes that do not alter the contract are patches. Milestone 2 analysis moved
   `DabMix.version` to `0.2.0`; Milestone 3 AutoMix planning and plan
   application moved it to `0.3.0`; Milestone 4A beat-matched transitions,
-  per-deck rate application, and DabPlayer pin adoption move it to `0.4.0`.
+  per-deck rate application, and DabPlayer pin adoption moved it to `0.4.0`;
+  optional PCM-reader analysis input and DabPlayer pin adoption move it to
+  `0.5.0`.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 62 offline tests pass locally; 1 gated macOS
+- **Current test coverage:** 67 offline tests pass locally; 1 gated macOS
   hardware validation test is skipped by default and passes with
   `DABMIX_MAC_REALTIME_VALIDATION=1` (see
   [`macos-realtime-validation.md`](macos-realtime-validation.md)).
@@ -698,9 +747,16 @@ public struct AutoMixPlanner: Sendable {
     overlap boundaries, exact short-track gapless handoff on the real
     `DabMixer`/`DabDeck` graph, failed-preload fresh-start fallback with a
     resolver that fails once (including the single `.preloadFailed` event),
-    a beat-aligned AutoMix plan applied to real rendered PCM, and a
-    beat-matched plan with per-deck WSOLA incoming rate, media-span-corrected
-    equal-power envelopes, rate restore, and natural end on real rendered PCM.
+    a beat-aligned AutoMix plan applied to real rendered PCM, a beat-matched
+    plan with per-deck WSOLA incoming rate, media-span-corrected equal-power
+    envelopes, rate restore, and natural end on real rendered PCM, and
+    `DabMixPlayer.makePCMReader` attached active/prefetched-entry analysis via
+    `TrackAnalyzer` without changing playback state.
+  - `PCMReaderAnalysisTests` covers standalone `DabPCMReader` mono/stereo
+    analysis equivalence, cache-hit reader cancellation without consuming,
+    propagated `DabPCMReaderError`, chunk timeline/contiguity/sample-rate/
+    stereo-length validation, mono downmix, invalid sample errors, empty
+    streams, and task cancellation cancelling the reader.
   - `TrackAnalysisTests` covers silent-input confidence, synthetic 120 BPM
     click-track tempo/beat grid/cue points, major/minor triad key detection,
     energy curve and peak cue, deterministic results, cache reuse, cache key
@@ -740,12 +796,21 @@ public struct AutoMixPlanner: Sendable {
   "crossfade now" command in this milestone.
 - **Seek during transition:** seeking cancels the transition rather than
   seeking both decks together; hosts must treat the transition as ended.
-- **Analysis input boundary:** the host must supply decoded mono PCM and a
-  stable content key. Per the 2026-12-26 product decision, DabMusic defers
-  enabling AutoMix until DabPlayer adds an optional public decoded-PCM
-  chunk/reader interface; DabMusic will not implement a separate decoder.
-  Missing analysis falls back to configured crossfade, and the host-fed
-  `TrackAnalyzer`/planner APIs remain usable in the meantime.
+- **Analysis input boundary and reader limits:** DabMix accepts either
+  host-supplied decoded mono PCM (`AnalysisAudio`) or DabPlayer's optional
+  `DabPCMReader` chunks (`makePCMReader` + `TrackAnalyzer.analyze(reader:)`),
+  and remains decoder/network/service-free. Analysis is still opt-in and
+  host-invoked; DabMusic may enable AutoMix when ready. Reader chunks must be
+  complete from entry frame 0 and contiguous: late-attached partial history
+  windows are rejected (`invalidReaderAudio`) rather than cached under the
+  full content key. Attached readers reuse active/prefetched decode/network
+  paths but have bounded history/queue and can fail with `.bufferOverflow` for
+  slow consumers; standalone readers decode independently and apply
+  backpressure without engine/output; unknown-duration streams have
+  `entryDuration == nil` and need end-of-stream or cancellation. Provider errors
+  propagate as `DabPCMReaderError`. Complete mono accumulation still scales
+  with track length; a future streaming analyzer can change that without
+  changing the reader boundary.
 - **Analysis algorithm limits:** tempo search is bounded to `80...180` BPM,
   key detection is major/minor only, energy uses 250 ms windows, and there is no
   structural/modulation segmentation. All features are advisory and carry

@@ -246,6 +246,9 @@ public struct TrackAnalysisError: Error, Sendable, Equatable, LocalizedError {
         case invalidSampleRate
         /// A sample was NaN or infinite.
         case nonFiniteSample
+        /// Chunks read from a decoded PCM reader were malformed, incomplete,
+        /// inconsistent, or did not start at entry frame zero.
+        case invalidReaderAudio
     }
 
     /// Machine-readable error category.

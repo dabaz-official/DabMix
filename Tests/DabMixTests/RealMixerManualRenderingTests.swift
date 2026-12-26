@@ -645,4 +645,68 @@ final class RealMixerManualRenderingTests: XCTestCase {
         }
         XCTAssertTrue(stopped)
     }
+
+    func testPlayerMakePCMReaderAnalyzesActiveAndPrefetchedEntries() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "reader-a.flac",
+            amplitude: 0.25,
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "reader-b.flac",
+            amplitude: 0.5,
+            duration: 1.5,
+            in: directory
+        )
+        let entryA = makeEntry("a", url: urlA)
+        let entryB = makeEntry("b", url: urlB)
+        let context = makeContext(crossfadeSeconds: 6)
+        defer { context.player.stop() }
+        context.player.play(entryA)
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+
+        let analyzer = TrackAnalyzer(
+            cacheDirectory: directory.appendingPathComponent("analysis-cache")
+        )
+        let options = DabPCMReaderOptions(
+            channelLayout: .mono,
+            maximumChunkFrames: 1_024,
+            maximumBufferedFrames: 65_536
+        )
+        let activeReader = context.player.makePCMReader(for: entryA, options: options)
+        let activeAnalysis = try await analyzer.analyze(
+            contentKey: "reader-a",
+            reader: activeReader
+        )
+        XCTAssertEqual(activeAnalysis.contentKey, "reader-a")
+        XCTAssertEqual(activeAnalysis.duration, 1.5, accuracy: 0.05)
+        XCTAssertEqual(activeAnalysis.sampleRate, sampleRate, accuracy: 1e-9)
+        XCTAssertEqual(activeAnalysis.energy.peak, 0.25, accuracy: 0.01)
+        XCTAssertEqual(context.player.state, .playing(entryID: "a"))
+
+        context.player.replaceUpcoming([entryB])
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+        let prefetchedReader = context.player.makePCMReader(for: entryB, options: options)
+        let prefetchedAnalysis = try await analyzer.analyze(
+            contentKey: "reader-b",
+            reader: prefetchedReader
+        )
+        XCTAssertEqual(prefetchedAnalysis.contentKey, "reader-b")
+        XCTAssertEqual(prefetchedAnalysis.duration, 1.5, accuracy: 0.05)
+        XCTAssertEqual(prefetchedAnalysis.sampleRate, sampleRate, accuracy: 1e-9)
+        XCTAssertEqual(prefetchedAnalysis.energy.peak, 0.5, accuracy: 0.01)
+        XCTAssertEqual(context.player.state, .playing(entryID: "a"))
+        XCTAssertEqual(context.player.currentEntry?.id, "a")
+        XCTAssertEqual(context.bus.mixer.decks[1].state, .ready(entryID: "b"))
+        XCTAssertEqual(context.bus.mixer.decks[1].renderedFrame, 0)
+    }
 }

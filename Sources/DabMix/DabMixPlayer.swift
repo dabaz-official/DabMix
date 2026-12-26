@@ -313,6 +313,24 @@ public final class DabMixPlayer {
         return decks[activeIndex].clock()
     }
 
+    /// Creates an optional decoded PCM reader for `entry` off the audio render
+    /// path, suitable for `TrackAnalyzer.analyze(contentKey:reader:)`.
+    ///
+    /// When `entry` matches an active or prefetched entry owned by this
+    /// player's shared `DabMixer`, the reader attaches to that producer's
+    /// decoded PCM hub and reuses its resolver/decoder/network/trim/seek work
+    /// without opening another connection. Otherwise it falls back to a
+    /// standalone decode (`DabPCMReader.open`). Creating, consuming, or
+    /// cancelling the reader never changes playback state, queue, rate, gain,
+    /// or ring consumption. The caller owns the returned reader; `TrackAnalyzer`
+    /// consumes and cancels it during analysis.
+    public func makePCMReader(
+        for entry: AudioEntry,
+        options: DabPCMReaderOptions = DabPCMReaderOptions()
+    ) -> DabPCMReader {
+        bus.makePCMReader(for: entry, options: options)
+    }
+
     // MARK: - Session helpers
 
     func resetSession(clearUpcoming: Bool) {

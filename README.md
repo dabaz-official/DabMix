@@ -5,9 +5,9 @@ for transitions between tracks on iOS and macOS.
 
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
 > analysis with a versioned local cache), Milestone 3 (AutoMix planning with
-> frame-scheduled player integration), and Milestone 4A (beat-matched
-> crossfade with per-deck pitch-preserving rate) are implemented. EQ/filter
-> sweeps and other smart DSP remain future work. See
+> frame-scheduled player integration), Milestone 4A (beat-matched crossfade
+> with per-deck pitch-preserving rate), and optional PCM-reader analysis input
+> are implemented. EQ/filter sweeps and other smart DSP remain future work. See
 > [`docs/interface.md`](docs/interface.md) for the public contract.
 
 ## Scope
@@ -24,6 +24,9 @@ DabMix owns:
   crossfade, and frame-scheduled plan application in `DabMixPlayer`
 - deterministic beat-matched crossfade planning and frame-scheduled incoming
   deck rate application with layered AutoMix/configured fallback
+- optional decoded-PCM reader input from DabPlayer for host-invoked track
+  analysis (active/prefetched attach or standalone decode), with cache and
+  fallback behavior unchanged
 
 DabMix deliberately does not own:
 
@@ -33,7 +36,7 @@ DabMix deliberately does not own:
 
 ## Dependency
 
-- `DabPlayer` pinned at `401dd8f1dd362e8654fae22dc198de13f6e2fa29` in
+- `DabPlayer` pinned at `6740e5ce1a99c2c19cff12f2f57f7d2d998ce651` in
   `Package.swift` and `Package.resolved`
 
 ## Commands
@@ -70,5 +73,7 @@ DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh
   — architecture decision for AutoMix planning and fallback
 - [`docs/adr/0004-beat-matched-transitions.md`](docs/adr/0004-beat-matched-transitions.md)
   — architecture decision for beat-matched planning and per-deck rate application
+- [`docs/adr/0005-pcm-reader-analysis-input.md`](docs/adr/0005-pcm-reader-analysis-input.md)
+  — architecture decision for optional PCM-reader analysis input
 - [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
   recorded hardware validation results and limits
