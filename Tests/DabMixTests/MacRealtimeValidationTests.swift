@@ -359,4 +359,233 @@ final class MacRealtimeValidationTests: XCTestCase {
                 + "tapFrames=\(tap.frames) tapPeak=\(tap.peak)"
         )
     }
+
+    func testRealtimeFilterSweepTransitionRateRestoreAndNaturalEnd() async throws {
+        try requireMacRealtimeValidation()
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeToneFLAC(
+            named: "rt-filter-a.flac",
+            frequency: 3_000,
+            amplitude: 0.25,
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeToneFLAC(
+            named: "rt-filter-b.flac",
+            frequency: 4_000,
+            amplitude: 0.5,
+            duration: 1.5,
+            in: directory
+        )
+        let outgoing = makeAnalysis(
+            key: "a",
+            bpm: 126,
+            beatTimes: [0.5, 1.0],
+            duration: 1.5
+        )
+        let incoming = makeAnalysis(
+            key: "b",
+            bpm: 120,
+            beatTimes: [0],
+            duration: 1.5
+        )
+        let plan = BeatMatchPlanner().plan(BeatMatchPlanningInput(
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming,
+            outgoingDuration: 1.5,
+            incomingDuration: 1.5,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(plan.strategy, .beatMatchedCrossfade)
+        let expectedRate = try XCTUnwrap(plan.incomingPlaybackRate)
+        XCTAssertEqual(expectedRate, 1.05, accuracy: 1e-12)
+        let filterPlan = FilterSweepPlanner().plan(FilterSweepPlanningInput(
+            beatMatchPlan: plan,
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming
+        ))
+        XCTAssertEqual(filterPlan.strategy, .lowPassSweep)
+        XCTAssertEqual(filterPlan.minimumCutoffHz, 300)
+        XCTAssertNil(filterPlan.fallbackReason)
+
+        let configuration = DabMixConfiguration(
+            crossfadeSeconds: 6,
+            player: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 0.5,
+                outputSampleRate: nil,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            )
+        )
+        let player = DabMixPlayer(configuration: configuration)
+        player.volume = 0.05
+        let recorder = RealtimeMixEventRecorder()
+        player.delegate = recorder
+
+        let bus = try XCTUnwrap(player.bus as? DabMixerBus)
+        let mixer = bus.mixer
+        let outputSampleRate = mixer.sampleRate
+        let deckA = mixer.decks[0]
+        let deckB = mixer.decks[1]
+        let tapCounter = RealtimeTapCounter()
+        mixer.audioTap = { left, right, count, _ in
+            tapCounter.record(left: left, right: right, count: count)
+        }
+        defer {
+            mixer.audioTap = nil
+            player.stop()
+        }
+
+        let start = realtimeNow()
+        player.play(AudioEntry(id: "a", source: .file(url: urlA)))
+        let startedA = await waitUntil(timeout: 5.0) {
+            player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        let startupLatency = realtimeNow() - start
+        let startedAt = realtimeNow()
+
+        player.replaceUpcoming(
+            [AudioEntry(id: "b", source: .file(url: urlB))],
+            beatMatchPlan: plan,
+            filterSweepPlan: filterPlan
+        )
+        let preloaded = await waitUntil(timeout: 5.0) {
+            if let preload = player.preload, case .ready = preload.phase {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(preloaded)
+        let preloadLatency = realtimeNow() - startedAt
+
+        var underrunSamples = 0
+        func sampleUnderruns() {
+            if deckA.lastRenderUnderrun || deckB.lastRenderUnderrun || mixer.lastRenderUnderrun {
+                underrunSamples += 1
+            }
+        }
+
+        let began = await waitUntil(timeout: 6.0) {
+            sampleUnderruns()
+            return recorder.transitionBeganTime != nil
+        }
+        XCTAssertTrue(began)
+        let beganAt = try XCTUnwrap(recorder.transitionBeganTime)
+        let beganElapsed = beganAt - startedAt
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+        sampleUnderruns()
+        let midFadeRate = deckB.playbackRate
+        let midFadeSteps = deckB.playbackRateSteps
+        let midFadeClock = deckB.clock()
+        let midFadePlayerState = player.state
+        let activeDiagnostics = player.transitionDiagnostics
+        let activeOutgoingFilterPoints = deckA.filterPoints
+        let activeIncomingFilterPoints = deckB.filterPoints
+
+        let ended = await waitUntil(timeout: 5.0) {
+            sampleUnderruns()
+            return recorder.transitionEndedTime != nil
+        }
+        XCTAssertTrue(ended)
+        let endedAt = try XCTUnwrap(recorder.transitionEndedTime)
+        let fadeEventDelta = endedAt - beganAt
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        sampleUnderruns()
+        let afterEndRate = deckB.playbackRate
+        let afterEndSteps = deckB.playbackRateSteps
+        let afterEndClock = deckB.clock()
+        let afterEndPlayerState = player.state
+        let endedDiagnostics = player.transitionDiagnostics
+        let afterEndOutgoingFilterCount = deckA.filterPoints.count
+        let afterEndIncomingFilterCount = deckB.filterPoints.count
+
+        let stopped = await waitUntil(timeout: 6.0) {
+            sampleUnderruns()
+            return player.state == .stopped
+        }
+        XCTAssertTrue(stopped)
+        let stoppedAt = realtimeNow()
+        let totalFromStart = stoppedAt - startedAt
+        let tap = tapCounter.snapshot
+
+        XCTAssertLessThan(startupLatency, 1.0)
+        XCTAssertLessThan(preloadLatency, 2.0)
+        XCTAssertEqual(beganElapsed, 0.5, accuracy: 0.5)
+        XCTAssertEqual(midFadeRate, Float(expectedRate), accuracy: 1e-4)
+        XCTAssertEqual(midFadeSteps.count, 1)
+        XCTAssertEqual(midFadeSteps.first?.rate, 1.0)
+        XCTAssertEqual(midFadeClock?.playbackRate ?? -1, expectedRate, accuracy: 0.02)
+        XCTAssertEqual(midFadeClock?.isAdvancing, true)
+        XCTAssertEqual(midFadePlayerState, .playing(entryID: "b"))
+        XCTAssertEqual(activeDiagnostics?.filterSweepApplied, true)
+        XCTAssertEqual(activeDiagnostics?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertEqual(activeDiagnostics?.incomingPlaybackRate ?? -1, expectedRate, accuracy: 1e-12)
+        XCTAssertEqual(activeDiagnostics?.isActive, true)
+        XCTAssertNil(activeDiagnostics?.completed)
+        XCTAssertEqual(activeDiagnostics?.restoredToUnity, false)
+        XCTAssertEqual(activeOutgoingFilterPoints.count, 2)
+        XCTAssertEqual(activeIncomingFilterPoints.count, 3)
+        XCTAssertEqual(activeIncomingFilterPoints.first?.cutoffHz, 300)
+        XCTAssertEqual(activeIncomingFilterPoints.last?.isBypassed, true)
+        XCTAssertEqual(
+            activeIncomingFilterPoints.last?.busFrame,
+            activeDiagnostics?.endBusFrame
+        )
+        XCTAssertEqual(activeOutgoingFilterPoints.last?.cutoffHz, 300)
+        XCTAssertEqual(
+            activeOutgoingFilterPoints.first?.busFrame,
+            activeDiagnostics?.startBusFrame
+        )
+        XCTAssertEqual(activeOutgoingFilterPoints.last?.busFrame, activeDiagnostics?.endBusFrame)
+        XCTAssertEqual(fadeEventDelta, 1.0, accuracy: 0.4)
+        XCTAssertEqual(afterEndRate, 1.0, accuracy: 1e-4)
+        XCTAssertTrue(afterEndSteps.isEmpty)
+        XCTAssertEqual(afterEndClock?.playbackRate ?? -1, 1.0, accuracy: 0.02)
+        XCTAssertEqual(afterEndPlayerState, .playing(entryID: "b"))
+        XCTAssertEqual(endedDiagnostics?.filterSweepApplied, true)
+        XCTAssertEqual(endedDiagnostics?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertEqual(endedDiagnostics?.completed, true)
+        XCTAssertEqual(endedDiagnostics?.restoredToUnity, true)
+        XCTAssertEqual(endedDiagnostics?.isActive, false)
+        XCTAssertEqual(afterEndOutgoingFilterCount, 0)
+        XCTAssertEqual(afterEndIncomingFilterCount, 0)
+        XCTAssertEqual(totalFromStart, 1.95, accuracy: 0.9)
+        XCTAssertEqual(underrunSamples, 0)
+        XCTAssertEqual(recorder.count(of: .transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 1
+        )), 1)
+        XCTAssertEqual(recorder.count(of: .transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )), 1)
+        XCTAssertTrue(recorder.events.contains(.currentEntryChanged(entryID: "b")))
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        XCTAssertGreaterThan(tap.callbacks, 0)
+        XCTAssertGreaterThan(tap.frames, 0)
+        XCTAssertGreaterThan(tap.peak, 0.002)
+        print(
+            "DABMIX_REALTIME filterSweep outputRate=\(outputSampleRate) "
+                + "startupMs=\(startupLatency * 1000) "
+                + "preloadMs=\(preloadLatency * 1000) "
+                + "transitionBeganElapsedSec=\(beganElapsed) "
+                + "midRate=\(midFadeRate) midClockRate=\(midFadeClock?.playbackRate ?? -1) "
+                + "filterCutoff=\(activeDiagnostics?.filterSweepMinimumCutoffHz ?? -1) "
+                + "outgoingPoints=\(activeOutgoingFilterPoints.count) "
+                + "incomingPoints=\(activeIncomingFilterPoints.count) "
+                + "fadeEventDeltaSec=\(fadeEventDelta) "
+                + "afterEndRate=\(afterEndRate) "
+                + "filterPointsAfterEnd=\(afterEndOutgoingFilterCount + afterEndIncomingFilterCount) "
+                + "totalFromStartSec=\(totalFromStart) "
+                + "underrunSamples=\(underrunSamples) tapCallbacks=\(tap.callbacks) "
+                + "tapFrames=\(tap.frames) tapPeak=\(tap.peak)"
+        )
+    }
 }

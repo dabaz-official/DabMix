@@ -87,9 +87,11 @@ and off the render path.
   sweeps). No boost, resonance/Q, shelf, multiband EQ, custom effects, key
   shift, outgoing tempo change, gradual rate ramp, incoming offset, or
   energy-adaptive cutoff shape. Filter plans rely on host pairing and are not
-  content-key checked. Hardware-route/device validation of the filter DSP
-  remains a follow-up; current coverage is manual-rendering real-mixer plus
-  fake-deck tests.
+  content-key checked. Gated macOS hardware validation (AirPods Pro 48 kHz,
+  three consecutive runs, 0 sampled underruns, non-silent tap) now covers
+  filter sweeps; iOS devices, built-in 44.1 kHz speakers, route switches,
+  CPU/thermal profiling, and subjective sweep listening confirmation remain
+  follow-up.
 
 ## Revisit if
 

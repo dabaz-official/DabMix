@@ -848,8 +848,8 @@ public struct AutoMixPlanner: Sendable {
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 81 offline tests pass locally; 1 gated macOS
-  hardware validation test is skipped by default and passes with
+- **Current test coverage:** 81 offline tests pass locally; 2 gated macOS
+  hardware validation tests are skipped by default and pass with
   `DABMIX_MAC_REALTIME_VALIDATION=1` (see
   [`macos-realtime-validation.md`](macos-realtime-validation.md)).
   - `CrossfadeTests` covers config clamping, equal-power curve values,
@@ -927,11 +927,17 @@ public struct AutoMixPlanner: Sendable {
     desired-start/tie-break selection, accepted rates/confidence/provenance,
     fallbackPlan layering, and determinism.
   - `MacRealtimeValidationTests` (gated by `DABMIX_MAC_REALTIME_VALIDATION=1`)
-    runs real-time hardware playback of a beat-matched transition through a
-    real `DabMixerBus`, checks incoming rate/clock, frame-scheduled restore,
-    transition/end events, tap PCM, underruns, and natural end. Three
-    consecutive hardware runs passed on AirPods Pro 24 kHz with listener
-    audibility confirmation; see
+    runs real-time hardware playback of beat-matched and filter-sweep
+    beat-matched transitions through a real `DabMixerBus`. The 4A case checks
+    incoming rate/clock, frame-scheduled restore, transition/end events, tap
+    PCM, underruns, and natural end; three consecutive hardware runs passed on
+    AirPods Pro 24 kHz with listener audibility confirmation. The 4B filter
+    case adds 3,000/4,000 Hz fixtures and `FilterSweepPlan` (minimum cutoff
+    300 Hz), checks active/ended filter diagnostics, per-deck filter points
+    and cleanup, rate/clock restore, events, tap PCM, underruns, and natural
+    end; three consecutive hardware runs passed on AirPods Pro 48 kHz (with
+    non-silent tap verification; subjective sweep listening confirmation not
+    separately recorded). See
     [`macos-realtime-validation.md`](macos-realtime-validation.md).
 - **Unknown-duration fallback coverage:** the sample-level unknown-duration
   fallback check lives in the injected-bus `ManualRenderingTests`; the
@@ -1033,8 +1039,13 @@ public struct AutoMixPlanner: Sendable {
   during sweeps; filtering changes spectral balance/loudness during the fade
   (no makeup gain) and is scheduled only on accepted smart transition
   schedules. Filter plans are not content-key checked, remain host-paired, and
-  are not validated on physical hardware beyond the manual-rendering tests
-  (including real `DabMixer` offline output). No arbitrary effect chains, key
+  are content-key checked. Real-time hardware validation of filter sweeps
+  passed three consecutive runs on AirPods Pro 48 kHz with zero sampled
+  underruns and non-silent tap output; iOS devices, built-in 44.1 kHz
+  speakers, route switches during sweeps, CPU/thermal profiling, and
+  subjective sweep listening confirmation remain follow-up (manual-rendering
+  real-mixer plus fake-deck tests cover the DSP/planning contract). No
+  arbitrary effect chains, key
   shift, outgoing tempo change, gradual rate ramp, incoming offset, or
   energy-adaptive sweep shape is included.
 
@@ -1566,7 +1577,12 @@ public let filterSweepMinimumCutoffHz: Double?
   high-frequency content at the scheduled bus frames; per-deck/stereo
   independence; filter + WSOLA rate + equal-power envelope combination;
   cancel/seek/stop/reset returns to bypass; no gap/drop; deterministic output.
-- TSan and generic iOS Simulator compile; no live-network test dependency.
+- `MacRealtimeValidationTests` (gated by `DABMIX_MAC_REALTIME_VALIDATION=1`)
+  covers filter-sweep + beat-match real-time hardware playback, active/ended
+  filter diagnostics and per-deck points, rate/clock restore, events, tap
+  PCM, underruns, natural end, and cleanup (3 consecutive AirPods Pro 48 kHz
+  runs passed); TSan and generic iOS Simulator compile remain required, and
+  no live-network test dependency is used.
 
 ### 14.6 Versioning and deferred work
 
