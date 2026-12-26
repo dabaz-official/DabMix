@@ -17,9 +17,13 @@ private final class FakeDeck: DabMixDeck {
     var gain: Float = 1
     var gainEnvelope: DeckGainEnvelope?
     var playbackRate: Float = 1 {
-        didSet { playbackRateSteps = [] }
+        didSet {
+            playbackRateSteps = []
+            playbackRateRamp = nil
+        }
     }
     private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
+    private(set) var playbackRateRamp: DeckPlaybackRateRamp?
     private(set) var filterPoints: [DeckFilterPoint] = []
 
     private(set) var preparedEntries: [AudioEntry] = []
@@ -43,6 +47,7 @@ private final class FakeDeck: DabMixDeck {
         duration = 0
         gainEnvelope = nil
         filterPoints = []
+        playbackRateRamp = nil
         state = .loading(entryID: entry.id)
         emit(.currentEntryChanged(entryID: entry.id))
         emit(.stateChanged(state))
@@ -56,6 +61,7 @@ private final class FakeDeck: DabMixDeck {
         duration = 0
         gainEnvelope = nil
         filterPoints = []
+        playbackRateRamp = nil
         state = .loading(entryID: entry.id)
         emit(.currentEntryChanged(entryID: entry.id))
         emit(.stateChanged(state))
@@ -86,12 +92,22 @@ private final class FakeDeck: DabMixDeck {
 
     func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
         let point = DeckPlaybackRatePoint(busFrame: frame, rate: rate)
+        playbackRateRamp = nil
         if let index = playbackRateSteps.firstIndex(where: { $0.busFrame == point.busFrame }) {
             playbackRateSteps[index] = point
         } else {
             playbackRateSteps.append(point)
             playbackRateSteps.sort { $0.busFrame < $1.busFrame }
         }
+    }
+
+    func setPlaybackRateRamp(_ ramp: DeckPlaybackRateRamp) {
+        playbackRateSteps = []
+        playbackRateRamp = ramp
+    }
+
+    func clearPlaybackRateRamp() {
+        playbackRateRamp = nil
     }
 
     func setFilterPoints(_ points: [DeckFilterPoint]) {
@@ -144,6 +160,7 @@ private final class FakeDeck: DabMixDeck {
         duration = 0
         gainEnvelope = nil
         filterPoints = []
+        playbackRateRamp = nil
         emit(.stateChanged(state))
         if hadEntry {
             emit(.currentEntryChanged(entryID: nil))
@@ -160,6 +177,7 @@ private final class FakeDeck: DabMixDeck {
         duration = 0
         gainEnvelope = nil
         filterPoints = []
+        playbackRateRamp = nil
         emit(.stateChanged(state))
         if hadEntry {
             emit(.currentEntryChanged(entryID: nil))
@@ -169,6 +187,7 @@ private final class FakeDeck: DabMixDeck {
     func seek(to time: TimeInterval) {
         seekTimes.append(time)
         filterPoints = []
+        playbackRateRamp = nil
         currentTime = time
         renderedFrame = Int64((time * sampleRate).rounded())
         emit(.progress(DeckProgress(
@@ -197,6 +216,7 @@ private final class FakeDeck: DabMixDeck {
         renderedFrame = Int64((duration * sampleRate).rounded())
         currentTime = duration
         filterPoints = []
+        playbackRateRamp = nil
         emit(.progress(DeckProgress(
             currentTime: duration,
             duration: duration,
@@ -211,6 +231,7 @@ private final class FakeDeck: DabMixDeck {
     func fail(_ error: PlayerError) {
         let entryID = currentEntry?.id
         filterPoints = []
+        playbackRateRamp = nil
         state = .failed(entryID: entryID, error: error)
         emit(.stateChanged(state))
         emit(.failed(entryID: entryID, error: error))
@@ -1009,6 +1030,197 @@ final class DabMixPlayerTests: XCTestCase {
         XCTAssertTrue(deckA.filterPoints.isEmpty)
         XCTAssertTrue(deckB.filterPoints.isEmpty)
         XCTAssertEqual(context.player.transitionDiagnostics?.filterSweepApplied, false)
+    }
+
+    private func makeRecoveryBeatMatchPlan(
+        recoveryDuration: TimeInterval = 2
+    ) -> BeatMatchPlan {
+        BeatMatchPlanner(
+            configuration: BeatMatchConfiguration(
+                rateRecoveryDuration: recoveryDuration
+            )
+        ).plan(BeatMatchPlanningInput(
+            outgoingAnalysis: makeAnalysis(
+                beatTimes: [24],
+                duration: 30,
+                bpm: 126
+            ),
+            incomingAnalysis: makeAnalysis(
+                beatTimes: [0],
+                duration: 20,
+                bpm: 120
+            ),
+            outgoingDuration: 30,
+            incomingDuration: 20,
+            configuredCrossfadeSeconds: 6
+        ))
+    }
+
+    // MARK: - Gradual rate recovery
+
+    func testRateRecoverySchedulesRampAndCompletesOnTick() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let beatPlan = makeRecoveryBeatMatchPlan(recoveryDuration: 2)
+        XCTAssertEqual(beatPlan.strategy, .beatMatchedCrossfade)
+        XCTAssertEqual(beatPlan.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(beatPlan.rateRecoveryDuration ?? -1, 2, accuracy: 1e-12)
+        let filterPlan = makeFilterSweepPlan(startTime: 24, duration: 6)
+        context.player.replaceUpcoming(
+            [makeEntry("b")],
+            beatMatchPlan: beatPlan,
+            filterSweepPlan: filterPlan
+        )
+        deckB.completeReady(duration: 20)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertEqual(context.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(context.player.transition?.endBusFrame, 30_000)
+        XCTAssertEqual(deckB.playbackRate, 1.05, accuracy: 1e-6)
+        XCTAssertTrue(deckB.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deckB.playbackRateRamp, DeckPlaybackRateRamp(
+            startBusFrame: 30_000,
+            endBusFrame: 32_000,
+            startRate: 1.05,
+            endRate: 1.0
+        ))
+        XCTAssertEqual(deckB.filterPoints.count, 3)
+        let active = context.player.transitionDiagnostics
+        XCTAssertEqual(active?.rateRestoreBusFrame, 30_000)
+        XCTAssertEqual(active?.rateRecoveryDuration ?? -1, 2, accuracy: 1e-12)
+        XCTAssertEqual(active?.rateRecoveryEndBusFrame, 32_000)
+        XCTAssertEqual(active?.restoredToUnity, false)
+        XCTAssertEqual(active?.filterSweepApplied, true)
+        XCTAssertEqual(active?.filterSweepMinimumCutoffHz, 300)
+
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+        XCTAssertEqual(deckB.playbackRate, 1.05, accuracy: 1e-6)
+        XCTAssertEqual(deckB.playbackRateRamp, DeckPlaybackRateRamp(
+            startBusFrame: 30_000,
+            endBusFrame: 32_000,
+            startRate: 1.05,
+            endRate: 1.0
+        ))
+        XCTAssertTrue(deckB.filterPoints.isEmpty)
+        let ended = context.player.transitionDiagnostics
+        XCTAssertEqual(ended?.isActive, false)
+        XCTAssertEqual(ended?.completed, true)
+        XCTAssertEqual(ended?.restoredToUnity, false)
+        XCTAssertEqual(ended?.rateRecoveryDuration ?? -1, 2, accuracy: 1e-12)
+        XCTAssertEqual(ended?.rateRecoveryEndBusFrame, 32_000)
+        XCTAssertEqual(ended?.filterSweepApplied, true)
+        XCTAssertNil(context.player.stagedBeatMatchPlan)
+
+        context.bus.renderedFrames = 31_500
+        deckB.advance(to: 7_500)
+        context.player.tick()
+        XCTAssertEqual(deckB.playbackRate, 1.05, accuracy: 1e-6)
+        XCTAssertNotNil(deckB.playbackRateRamp)
+        XCTAssertEqual(context.player.transitionDiagnostics?.restoredToUnity, false)
+
+        context.bus.renderedFrames = 32_000
+        deckB.advance(to: 8_000)
+        context.player.tick()
+        XCTAssertEqual(deckB.playbackRate, 1, accuracy: 1e-6)
+        XCTAssertNil(deckB.playbackRateRamp)
+        let completed = context.player.transitionDiagnostics
+        XCTAssertEqual(completed?.isActive, false)
+        XCTAssertEqual(completed?.completed, true)
+        XCTAssertEqual(completed?.restoredToUnity, true)
+        XCTAssertEqual(completed?.rateRecoveryDuration ?? -1, 2, accuracy: 1e-12)
+        XCTAssertEqual(completed?.rateRecoveryEndBusFrame, 32_000)
+        XCTAssertEqual(completed?.filterSweepApplied, true)
+    }
+
+    func testRateRecoveryInvalidCoverageFallsBackToAbruptRestore() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let beatPlan = makeRecoveryBeatMatchPlan(recoveryDuration: 2)
+        context.player.replaceUpcoming([makeEntry("b")], beatMatchPlan: beatPlan)
+        // Plan was computed for incomingDuration 20 s, but the actual deck is
+        // too short for fade (6.3 s) + recovery (2.05 s) media.
+        deckB.completeReady(duration: 7)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertEqual(deckB.playbackRate, 1.05, accuracy: 1e-6)
+        XCTAssertNil(deckB.playbackRateRamp)
+        XCTAssertEqual(
+            deckB.playbackRateSteps,
+            [DeckPlaybackRatePoint(busFrame: 30_000, rate: 1.0)]
+        )
+        let active = context.player.transitionDiagnostics
+        XCTAssertNil(active?.rateRecoveryDuration)
+        XCTAssertNil(active?.rateRecoveryEndBusFrame)
+        XCTAssertEqual(active?.rateRestoreBusFrame, 30_000)
+
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        context.player.tick()
+        XCTAssertNil(context.player.transition)
+        XCTAssertEqual(deckB.playbackRate, 1)
+        XCTAssertTrue(deckB.playbackRateSteps.isEmpty)
+        let ended = context.player.transitionDiagnostics
+        XCTAssertEqual(ended?.completed, true)
+        XCTAssertEqual(ended?.restoredToUnity, true)
+        XCTAssertNil(ended?.rateRecoveryDuration)
+        XCTAssertNil(ended?.rateRecoveryEndBusFrame)
+    }
+
+    func testRateRecoveryCancelledBySeekAndResetPaths() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let beatPlan = makeRecoveryBeatMatchPlan(recoveryDuration: 2)
+        context.player.replaceUpcoming([makeEntry("b")], beatMatchPlan: beatPlan)
+        deckB.completeReady(duration: 20)
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        context.player.tick()
+        XCTAssertNotNil(deckB.playbackRateRamp)
+        XCTAssertEqual(context.player.transitionDiagnostics?.restoredToUnity, false)
+
+        context.player.seek(to: 5)
+        XCTAssertEqual(deckB.playbackRate, 1)
+        XCTAssertNil(deckB.playbackRateRamp)
+        XCTAssertEqual(context.player.transitionDiagnostics?.restoredToUnity, true)
+        XCTAssertEqual(context.player.transitionDiagnostics?.rateRecoveryDuration ?? -1, 2, accuracy: 1e-12)
+
+        // Session reset also clears a pending recovery and diagnostics.
+        let resetContext = makePlayer()
+        let resetA = resetContext.bus.decks[0]
+        let resetB = resetContext.bus.decks[1]
+        startPlaying(makeEntry("a"), on: resetA, player: resetContext.player, duration: 30)
+        resetContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            beatMatchPlan: beatPlan
+        )
+        resetB.completeReady(duration: 20)
+        resetContext.bus.renderedFrames = 23_850
+        resetA.advance(to: 23_850)
+        resetContext.player.tick()
+        resetContext.bus.renderedFrames = 30_000
+        resetB.advance(to: 6_000)
+        resetContext.player.tick()
+        XCTAssertNotNil(resetB.playbackRateRamp)
+        resetContext.player.play(makeEntry("c"))
+        XCTAssertNil(resetB.playbackRateRamp)
+        XCTAssertNil(resetContext.player.transitionDiagnostics)
     }
 
     // MARK: - Beat-match plan application

@@ -1,16 +1,19 @@
 # macOS Real-Time Validation
 
-- **Status:** recorded for the default Bluetooth AirPods Pro output route:
-  Milestone 4A beat-match at 24 kHz (listener audibility confirmed) and
-  Milestone 4B filter-sweep + beat-match at 48 kHz (automated + non-silent tap
+- **Status:** recorded for default macOS output routes: Milestone 4A
+  beat-match on AirPods Pro 24 kHz (listener audibility confirmed), Milestone
+  4B filter-sweep + beat-match on AirPods Pro 48 kHz (automated + non-silent
+  tap verified), and Milestone 4C gradual rate recovery + filter + beat-match
+  on built-in MacBook Pro Speakers 44.1 kHz (automated + non-silent tap
   verified)
 - **Date:** 2026-12-26
 - **Scope:** hardware-backed macOS real-time validation of Milestone 4A
-  beat-matched transitions and Milestone 4B filter-sweep transitions: real
-  `DabMixerBus`/`DabMixer`/`DabDeck` playback, plan application, per-deck
+  beat-matched transitions, Milestone 4B filter-sweep transitions, and
+  Milestone 4C gradual post-transition rate recovery: real
+  `DabMixerBus`/`DabMixer`/`DabDeck` playback, plan/ramp application, per-deck
   filter-point scheduling, WSOLA incoming rate and clock behavior, exact
-  restore/filter cleanup at transition end, transition/end events, tap output,
-  and natural end.
+  restore/filter/ramp cleanup at transition/recovery end, transition/end
+  events, tap output, and natural end.
 
 ## Host and command
 
@@ -132,20 +135,71 @@ confirmation recorded above. The 4B 48 kHz run verified non-silent tap output
 and real-time correctness automatically; a separate subjective listening
 confirmation of the filter sweep was not recorded here.
 
+## Results — Milestone 4C gradual rate recovery + filter + beat-match (MacBook Pro Speakers 44.1 kHz), 3 consecutive iterations
+
+Command: `DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh`
+(default route during this run: built-in MacBook Pro Speakers, 44,100 Hz).
+Each iteration ran all three `MacRealtimeValidationTests` cases (4A
+beat-match, 4B filter+beat-match, 4C recovery+filter+beat-match); all passed,
+0 failures, 0 sampled underruns, and no failure events.
+
+| 4C rate-recovery metric | Iteration 1 | Iteration 2 | Iteration 3 |
+|---|---:|---:|---:|
+| Output sample rate | 44,100 Hz | 44,100 Hz | 44,100 Hz |
+| Startup-to-playing | 22.1 ms | 21.4 ms | 22.8 ms |
+| Upcoming preload-ready | 11.0 ms | 11.2 ms | 11.2 ms |
+| Mid-fade scalar / clock rate | 1.05 / 1.05 | 1.05 / 1.05 | 1.05 / 1.05 |
+| Recovery duration / frames | 1.5 s / 66,150 | 1.5 s / 66,150 | 1.5 s / 66,150 |
+| Filter cutoff | 300 Hz | 300 Hz | 300 Hz |
+| Post-fade scalar rate (ramp active) | 1.05 | 1.05 | 1.05 |
+| Recovery completion elapsed | 1.503 s | 1.516 s | 1.501 s |
+| Recovered scalar rate | 1.0 | 1.0 | 1.0 |
+| Total playing start → stopped | 3.431 s | 3.453 s | 3.457 s |
+| Sampled underrun windows | 0 | 0 | 0 |
+| Tap callbacks / frames / peak | 34 / 149,940 / 0.02500 | 34 / 149,940 / 0.02500 | 34 / 149,940 / 0.02500 |
+| Test wall duration | 3.701 s | 3.710 s | 3.722 s |
+
+Verified assertions in every 4C iteration:
+
+- beat-match plan accepted (`incomingPlaybackRate == 1.05`, start `0.5 s`,
+  duration `1.0 s`, `rateRecoveryDuration == 1.5 s`) and filter plan accepted
+  (`.lowPassSweep`, min `300 Hz`);
+- mid-fade incoming scalar/clock rate `1.05`, `playbackRateRamp` exactly
+  `startBusFrame == endBusFrame`, `endBusFrame == fadeEnd + round(1.5 * outputRate)`,
+  `startRate == 1.05`, `endRate == 1.0`, and 3 incoming filter points active;
+- active diagnostics reported `rateRecoveryDuration == 1.5`,
+  `rateRecoveryEndBusFrame == fadeEnd + 66,150`, `restoredToUnity == false`,
+  `filterSweepApplied == true`, `filterSweepMinimumCutoffHz == 300`;
+- at `transitionEnded(completed: true)` diagnostics still reported
+  `restoredToUnity == false` while recovery remained active; post-fade scalar
+  rate stayed `1.05`, ramp stayed active, and both decks' filter points were
+  cleared;
+- recovery completion updated diagnostics to `restoredToUnity == true`,
+  committed scalar rate `1.0`, cleared the ramp/steps, and clock reported
+  `1.0`;
+- events/current entry/queue end/no failures, non-silent tap, zero sampled
+  underruns, and natural end/stopped all verified.
+- The 4A and 4B hardware tests also passed in the same three iterations on this
+  44.1 kHz built-in speaker route.
+
+Listening note: 4C was verified automatically (non-silent tap + real-time
+state/ramp assertions); a dedicated subjective listening confirmation of the
+gradual tempo recovery was not separately recorded here.
+
 ## Stability checks beyond the hardware loop
 
 - Three consecutive offline `swift test` runs: each executed 63 tests with 1
   gated hardware test skipped and 0 failures (6.5 s / 8.9 s / 6.9 s) at the
   time of 4A.
-- Current offline coverage after Milestone 4B: 81 offline tests pass locally;
-  2 gated macOS hardware tests (`MacRealtimeValidationTests`) skip by default
+- Current offline coverage after Milestone 4C: 89 offline tests pass locally;
+  3 gated macOS hardware tests (`MacRealtimeValidationTests`) skip by default
   and passed in the 3-iteration hardware run above.
 - Targeted ThreadSanitizer runs: 4A beat-match tests (34 tests passed, 0
   failures including real WSOLA manual-rendering tests) and 4B filter-sweep
   tests (9 tests passed, 0 failures including filter planner/player and real
   mixer filter tests).
-- Generic iOS Simulator compile: passed after Milestone 4A, 4B implementation,
-  and 4B hardware-test addition.
+- Generic iOS Simulator compile: passed after Milestone 4A, 4B, and 4C
+  implementation/test additions.
 
 ## Observed event timing and limits
 
@@ -173,6 +227,10 @@ confirmation of the filter sweep was not recorded here.
 - Filter sweeps use per-output-frame `exp`/`sin`/`cos` coefficient updates in
   DabPlayer during sweeps; the 48 kHz Bluetooth run showed 0 sampled underruns,
   but CPU/thermal/battery profiling on iOS devices was not performed here.
+- The 4C run covered built-in MacBook Pro Speakers at 44.1 kHz (three
+  iterations, 0 sampled underruns, non-silent tap); Bluetooth/AirPods 48 kHz,
+  iOS devices, route switches during recovery, and subjective listening of
+  gradual tempo recovery remain follow-up.
 - DabPlayer WSOLA limits remain documented in its ADR 0004: modest-rate
   quality target (`1 ± 0.08`), 256-output-frame grain boundary (~10.7 ms at
   24 kHz), supported extreme range `0.25...4.0` with expected artifacts, and

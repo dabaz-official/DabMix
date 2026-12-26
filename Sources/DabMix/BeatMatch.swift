@@ -9,8 +9,13 @@ import Foundation
 public struct BeatMatchConfiguration: Sendable, Equatable {
     /// Default allowed incoming-rate adjustment (±8%).
     public static let defaultMaximumTempoAdjustment = 0.08
+    /// Default post-transition rate-recovery window (disabled).
+    public static let defaultRateRecoveryDuration = 0.0
+    /// Allowed range for the requested recovery window in seconds.
+    public static let rateRecoveryDurationRange = 0.0...12.0
 
     private var maximumAdjustmentStorage: Double
+    private var rateRecoveryDurationStorage: Double
 
     /// Maximum absolute fractional adjustment allowed for the incoming rate.
     public var maximumTempoAdjustment: Double {
@@ -21,18 +26,39 @@ public struct BeatMatchConfiguration: Sendable, Equatable {
     /// AutoMix configuration used to produce the always-present fallback plan.
     public var fallback: AutoMixConfiguration
 
+    /// Requested post-transition linear rate-recovery window in seconds.
+    ///
+    /// Clamped to `rateRecoveryDurationRange` (`0...12`); non-finite input
+    /// becomes `0` (disabled). `0` preserves the existing abrupt restore at
+    /// the transition end frame. Effective duration may be shortened by
+    /// ``BeatMatchPlanner`` to fit remaining incoming media.
+    public var rateRecoveryDuration: TimeInterval {
+        get { rateRecoveryDurationStorage }
+        set { rateRecoveryDurationStorage = Self.clampRecovery(newValue) }
+    }
+
     /// Creates beat-match planning configuration.
     public init(
         maximumTempoAdjustment: Double = BeatMatchConfiguration.defaultMaximumTempoAdjustment,
-        fallback: AutoMixConfiguration = AutoMixConfiguration()
+        fallback: AutoMixConfiguration = AutoMixConfiguration(),
+        rateRecoveryDuration: TimeInterval = BeatMatchConfiguration.defaultRateRecoveryDuration
     ) {
         self.maximumAdjustmentStorage = Self.clampAdjustment(maximumTempoAdjustment)
         self.fallback = fallback
+        self.rateRecoveryDurationStorage = Self.clampRecovery(rateRecoveryDuration)
     }
 
     private static func clampAdjustment(_ value: Double) -> Double {
         guard value.isFinite else { return 0 }
         return min(max(value, 0), 0.5)
+    }
+
+    private static func clampRecovery(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(
+            max(value, rateRecoveryDurationRange.lowerBound),
+            rateRecoveryDurationRange.upperBound
+        )
     }
 }
 
@@ -120,6 +146,11 @@ public struct BeatMatchPlan: Sendable, Equatable {
     /// Always-present AutoMix plan for the same inputs; used on fallback or if
     /// the player cannot apply rate scheduling.
     public let fallbackPlan: AutoMixPlan
+    /// Effective post-transition rate-recovery window in seconds for an
+    /// accepted beat-matched plan, or `nil` when recovery is disabled,
+    /// unnecessary (rate already `1.0`), unavailable (fallback/insufficient
+    /// media), or clamped to zero.
+    public let rateRecoveryDuration: TimeInterval?
 
     init(
         strategy: BeatMatchStrategy,
@@ -129,7 +160,8 @@ public struct BeatMatchPlan: Sendable, Equatable {
         duration: TimeInterval?,
         confidence: Double,
         fallbackReason: BeatMatchFallbackReason?,
-        fallbackPlan: AutoMixPlan
+        fallbackPlan: AutoMixPlan,
+        rateRecoveryDuration: TimeInterval? = nil
     ) {
         self.strategy = strategy
         self.outgoingPlaybackRate = outgoingPlaybackRate
@@ -139,6 +171,7 @@ public struct BeatMatchPlan: Sendable, Equatable {
         self.confidence = confidence
         self.fallbackReason = fallbackReason
         self.fallbackPlan = fallbackPlan
+        self.rateRecoveryDuration = rateRecoveryDuration
     }
 }
 
@@ -290,6 +323,25 @@ public struct BeatMatchPlanner: Sendable {
             }
         }
 
+        let recoveryDuration: TimeInterval?
+        if configuration.rateRecoveryDuration > 0, incomingRate != 1.0 {
+            let availableMedia = max(
+                0,
+                incomingDuration - incomingRate * best.duration
+            )
+            let maxRecoveryDuration = availableMedia
+                * 2 / (incomingRate + 1)
+            let effective = min(
+                configuration.rateRecoveryDuration,
+                maxRecoveryDuration
+            )
+            recoveryDuration = effective.isFinite && effective > 0
+                ? effective
+                : nil
+        } else {
+            recoveryDuration = nil
+        }
+
         return BeatMatchPlan(
             strategy: .beatMatchedCrossfade,
             outgoingPlaybackRate: 1.0,
@@ -298,7 +350,8 @@ public struct BeatMatchPlanner: Sendable {
             duration: best.duration,
             confidence: fallbackPlan.confidence,
             fallbackReason: nil,
-            fallbackPlan: fallbackPlan
+            fallbackPlan: fallbackPlan,
+            rateRecoveryDuration: recoveryDuration
         )
     }
 }

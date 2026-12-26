@@ -92,6 +92,7 @@ extension DabMixPlayer {
             if transition != nil {
                 finishTransition(completed: false, startPreload: false)
             }
+            cancelRateRecovery()
             if preload?.scheduledStartBusFrame != nil {
                 clearPreload()
             }
@@ -104,6 +105,7 @@ extension DabMixPlayer {
         if transition != nil {
             finishTransition(completed: false, startPreload: false)
         }
+        cancelRateRecovery()
 
         if let next = pendingUpcoming {
             if handoffToPreloadedIfReady(from: index) {
@@ -316,6 +318,7 @@ extension DabMixPlayer {
     /// schedules envelopes ahead of the fade boundary and notices completion.
     func tick() {
         startPreloadIfNeeded()
+        finishRateRecoveryIfNeeded()
         if let transition {
             if bus.renderedFrames >= transition.endBusFrame {
                 finishTransition(completed: true)
@@ -331,7 +334,8 @@ extension DabMixPlayer {
     /// known finite duration. Without this, the next deck would start only
     /// after the main-actor `.ended` event, leaving a render-latency gap.
     private func checkGaplessHandoffStart() {
-        guard transition == nil,
+        guard rateRecovery == nil,
+              transition == nil,
               let activeIndex = activeDeckIndex,
               let preload,
               preload.phase == .ready,
@@ -515,6 +519,7 @@ extension DabMixPlayer {
         let requestedFrames: Int64
         var incomingPlaybackRate: Double?
         var isSmartSchedule = false
+        var plannedRecoveryDuration: TimeInterval?
         if let beatSchedule = applicableBeatMatchSchedule(
             activeDurationFrames: durationFrames,
             sampleRate: sampleRate,
@@ -525,6 +530,7 @@ extension DabMixPlayer {
             requestedFrames = beatSchedule.fadeFrames
             incomingPlaybackRate = beatSchedule.incomingPlaybackRate
             isSmartSchedule = true
+            plannedRecoveryDuration = stagedBeatMatchPlan?.rateRecoveryDuration
         } else if let planSchedule = applicableAutoMixSchedule(
             activeDurationFrames: durationFrames,
             sampleRate: sampleRate,
@@ -556,6 +562,7 @@ extension DabMixPlayer {
 
         let busDelta = max(0, outStart - currentFrame)
         let startBusFrame = bus.renderedFrames + busDelta
+        cancelRateRecovery()
         startTransition(
             fromIndex: activeIndex,
             to: preload,
@@ -563,7 +570,8 @@ extension DabMixPlayer {
             startBusFrame: startBusFrame,
             fadeFrames: fadeFrames,
             incomingPlaybackRate: incomingPlaybackRate,
-            isSmartSchedule: isSmartSchedule
+            isSmartSchedule: isSmartSchedule,
+            rateRecoveryDuration: plannedRecoveryDuration
         )
     }
 
@@ -612,7 +620,8 @@ extension DabMixPlayer {
         startBusFrame: Int64,
         fadeFrames: Int64,
         incomingPlaybackRate: Double?,
-        isSmartSchedule: Bool
+        isSmartSchedule: Bool,
+        rateRecoveryDuration: TimeInterval?
     ) {
         let toIndex = preload.deckIndex
         guard decks.indices.contains(fromIndex),
@@ -644,9 +653,38 @@ extension DabMixPlayer {
         fromDeck.gain = 1
         toDeck.gain = 1
         let endBusFrame = startBusFrame + fadeFrames
+        var appliedRateRecoveryDuration: TimeInterval?
+        var rateRecoveryEndBusFrame: Int64?
+        if let requestedRecovery = rateRecoveryDuration,
+           let incomingRate = incomingPlaybackRate,
+           incomingRate.isFinite,
+           incomingRate != 1.0,
+           requestedRecovery.isFinite,
+           requestedRecovery > 0,
+           toDeck.duration.isFinite,
+           toDeck.duration > 0 {
+            let recoveryFrames = Int64((requestedRecovery * sampleRate).rounded())
+            let incomingFrames = toDeck.duration * sampleRate
+            let requiredMediaFrames = incomingRate * Double(fadeFrames)
+                + Double(recoveryFrames) * (incomingRate + 1) / 2
+            if recoveryFrames >= 1,
+               requiredMediaFrames <= incomingFrames + 1 {
+                appliedRateRecoveryDuration = requestedRecovery
+                rateRecoveryEndBusFrame = endBusFrame + recoveryFrames
+            }
+        }
         if let incomingPlaybackRate {
             toDeck.playbackRate = Float(incomingPlaybackRate)
-            toDeck.setPlaybackRate(1.0, atBusFrame: endBusFrame)
+            if let recoveryEnd = rateRecoveryEndBusFrame {
+                toDeck.setPlaybackRateRamp(DeckPlaybackRateRamp(
+                    startBusFrame: endBusFrame,
+                    endBusFrame: recoveryEnd,
+                    startRate: Float(incomingPlaybackRate),
+                    endRate: 1.0
+                ))
+            } else {
+                toDeck.setPlaybackRate(1.0, atBusFrame: endBusFrame)
+            }
         } else {
             toDeck.playbackRate = 1
         }
@@ -704,7 +742,9 @@ extension DabMixPlayer {
             endBusFrame: endBusFrame,
             fadeDuration: fadeDuration,
             incomingPlaybackRate: incomingPlaybackRate,
-            filterSweepMinimumCutoffHz: appliedFilter?.minimumCutoffHz
+            filterSweepMinimumCutoffHz: appliedFilter?.minimumCutoffHz,
+            rateRecoveryDuration: appliedRateRecoveryDuration,
+            rateRecoveryEndBusFrame: rateRecoveryEndBusFrame
         )
         currentEntry = toEntry
         announcedEntryID = toEntry.id
@@ -723,7 +763,9 @@ extension DabMixPlayer {
             completed: nil,
             restoredToUnity: false,
             filterSweepApplied: appliedFilter != nil,
-            filterSweepMinimumCutoffHz: appliedFilter?.minimumCutoffHz
+            filterSweepMinimumCutoffHz: appliedFilter?.minimumCutoffHz,
+            rateRecoveryDuration: appliedRateRecoveryDuration,
+            rateRecoveryEndBusFrame: rateRecoveryEndBusFrame
         )
 
         emit(.transitionBegan(
@@ -739,12 +781,30 @@ extension DabMixPlayer {
         guard let transition else { return }
         self.transition = nil
         let outgoingIndex = transition.outgoingDeckIndex
+        var pendingRecovery: RateRecoveryState?
+        var restoredToUnity = true
         if let activeIndex = activeDeckIndex {
             let active = decks[activeIndex]
             active.setGainEnvelope(nil)
             active.gain = 1
-            active.playbackRate = 1
             active.clearFilterPoints()
+            if completed,
+               let recoveryDuration = transition.rateRecoveryDuration,
+               let recoveryEnd = transition.rateRecoveryEndBusFrame,
+               recoveryEnd > transition.endBusFrame {
+                if bus.renderedFrames >= recoveryEnd {
+                    active.playbackRate = 1
+                } else {
+                    pendingRecovery = RateRecoveryState(
+                        deckIndex: activeIndex,
+                        endBusFrame: recoveryEnd,
+                        duration: recoveryDuration
+                    )
+                    restoredToUnity = false
+                }
+            } else {
+                active.playbackRate = 1
+            }
         }
         if outgoingIndex != activeDeckIndex {
             let outgoing = decks[outgoingIndex]
@@ -754,6 +814,7 @@ extension DabMixPlayer {
             outgoing.playbackRate = 1
             outgoing.clearFilterPoints()
         }
+        rateRecovery = pendingRecovery
         transitionDiagnostics = DabMixTransitionDiagnostics(
             fromEntryID: transition.fromEntryID,
             toEntryID: transition.toEntryID,
@@ -765,9 +826,11 @@ extension DabMixPlayer {
                 : transition.endBusFrame,
             isActive: false,
             completed: completed,
-            restoredToUnity: true,
+            restoredToUnity: restoredToUnity,
             filterSweepApplied: transition.filterSweepMinimumCutoffHz != nil,
-            filterSweepMinimumCutoffHz: transition.filterSweepMinimumCutoffHz
+            filterSweepMinimumCutoffHz: transition.filterSweepMinimumCutoffHz,
+            rateRecoveryDuration: transition.rateRecoveryDuration,
+            rateRecoveryEndBusFrame: transition.rateRecoveryEndBusFrame
         )
         emit(.transitionEnded(
             fromEntryID: transition.fromEntryID,
@@ -776,6 +839,35 @@ extension DabMixPlayer {
         ))
         if startPreload {
             startPreloadIfNeeded()
+        }
+    }
+
+    func finishRateRecoveryIfNeeded() {
+        guard let recovery = rateRecovery,
+              bus.renderedFrames >= recovery.endBusFrame else {
+            return
+        }
+        rateRecovery = nil
+        if decks.indices.contains(recovery.deckIndex) {
+            decks[recovery.deckIndex].playbackRate = 1
+        }
+        if let diagnostics = transitionDiagnostics,
+           !diagnostics.isActive,
+           !diagnostics.restoredToUnity {
+            transitionDiagnostics = diagnostics.updating(restoredToUnity: true)
+        }
+    }
+
+    func cancelRateRecovery() {
+        guard let recovery = rateRecovery else { return }
+        rateRecovery = nil
+        if decks.indices.contains(recovery.deckIndex) {
+            decks[recovery.deckIndex].playbackRate = 1
+        }
+        if let diagnostics = transitionDiagnostics,
+           !diagnostics.isActive,
+           !diagnostics.restoredToUnity {
+            transitionDiagnostics = diagnostics.updating(restoredToUnity: true)
         }
     }
 

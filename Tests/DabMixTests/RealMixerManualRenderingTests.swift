@@ -266,6 +266,165 @@ final class RealMixerManualRenderingTests: XCTestCase {
         return last.gain
     }
 
+    func testRealMixerBeatMatchRateRecoverySmoothlyRampsAndCompletes() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "recovery-a.flac",
+            amplitude: 0.25,
+            duration: 2.0,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "recovery-b.flac",
+            amplitude: 0.5,
+            duration: 3.0,
+            in: directory
+        )
+        let outgoing = makeAnalysis(
+            key: "a",
+            duration: 2.0,
+            beatTimes: [1.0],
+            bpm: 126
+        )
+        let incoming = makeAnalysis(
+            key: "b",
+            duration: 3.0,
+            beatTimes: [0],
+            bpm: 120
+        )
+        let plan = BeatMatchPlanner(
+            configuration: BeatMatchConfiguration(rateRecoveryDuration: 1.5)
+        ).plan(BeatMatchPlanningInput(
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming,
+            outgoingDuration: 2.0,
+            incomingDuration: 3.0,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(plan.strategy, .beatMatchedCrossfade)
+        XCTAssertEqual(plan.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(plan.startTime, 1.0)
+        XCTAssertEqual(plan.duration, 1.0)
+        XCTAssertEqual(plan.rateRecoveryDuration ?? -1, 1.5, accuracy: 1e-12)
+
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        context.player.replaceUpcoming(
+            [makeEntry("b", url: urlB)],
+            beatMatchPlan: plan
+        )
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+
+        let expectedRamp = DeckPlaybackRateRamp(
+            startBusFrame: 16_000,
+            endBusFrame: 28_000,
+            startRate: 1.05,
+            endRate: 1.0
+        )
+        var midFadeRate: Float?
+        var midFadeClockRate: Double?
+        var midFadeRamp: DeckPlaybackRateRamp?
+        var activeDiagnostics: DabMixTransitionDiagnostics?
+        var midRecoveryScalarRate: Float?
+        var midRecoveryClockRate: Double?
+        var midRecoveryRamp: DeckPlaybackRateRamp?
+        var midRecoveryDiagnostics: DabMixTransitionDiagnostics?
+        var afterRecoveryRate: Float?
+        var afterRecoveryClockRate: Double?
+        var afterRecoveryRamp: DeckPlaybackRateRamp?
+        var afterRecoveryDiagnostics: DabMixTransitionDiagnostics?
+
+        var left: [Float] = []
+        left.reserveCapacity(32_000)
+        var rendered = 0
+        while rendered < 32_000 {
+            let count = min(160, 32_000 - rendered)
+            let block = try context.bus.mixer.renderOffline(frames: count)
+            XCTAssertEqual(block.frameCount, count)
+            left.append(contentsOf: block.left)
+            context.player.tick()
+            rendered += count
+            let busFrame = context.bus.mixer.renderedFrames
+            let deckB = context.bus.mixer.decks[1]
+            if midFadeRate == nil, busFrame >= 12_000, context.player.transition != nil {
+                midFadeRate = deckB.playbackRate
+                midFadeClockRate = deckB.clock()?.playbackRate
+                midFadeRamp = deckB.playbackRateRamp
+                activeDiagnostics = context.player.transitionDiagnostics
+            }
+            if midRecoveryClockRate == nil,
+               busFrame >= 22_000,
+               context.player.transition == nil {
+                midRecoveryScalarRate = deckB.playbackRate
+                midRecoveryClockRate = deckB.clock()?.playbackRate
+                midRecoveryRamp = deckB.playbackRateRamp
+                midRecoveryDiagnostics = context.player.transitionDiagnostics
+            }
+            if afterRecoveryRate == nil,
+               busFrame >= 29_000,
+               context.player.transition == nil {
+                afterRecoveryRate = deckB.playbackRate
+                afterRecoveryClockRate = deckB.clock()?.playbackRate
+                afterRecoveryRamp = deckB.playbackRateRamp
+                afterRecoveryDiagnostics = context.player.transitionDiagnostics
+            }
+        }
+
+        XCTAssertEqual(midFadeRate ?? -1, 1.05, accuracy: 1e-4)
+        XCTAssertEqual(midFadeClockRate ?? -1, 1.05, accuracy: 0.01)
+        XCTAssertEqual(midFadeRamp, expectedRamp)
+        XCTAssertEqual(activeDiagnostics?.rateRestoreBusFrame, 16_000)
+        XCTAssertEqual(activeDiagnostics?.rateRecoveryDuration ?? -1, 1.5, accuracy: 1e-12)
+        XCTAssertEqual(activeDiagnostics?.rateRecoveryEndBusFrame, 28_000)
+        XCTAssertEqual(activeDiagnostics?.restoredToUnity, false)
+        XCTAssertEqual(activeDiagnostics?.isActive, true)
+
+        XCTAssertEqual(midRecoveryScalarRate ?? -1, 1.05, accuracy: 1e-4)
+        XCTAssertEqual(midRecoveryRamp, expectedRamp)
+        let midRecoveryRate = try XCTUnwrap(midRecoveryClockRate)
+        XCTAssertGreaterThan(midRecoveryRate, 1.015)
+        XCTAssertLessThan(midRecoveryRate, 1.035)
+        XCTAssertEqual(midRecoveryDiagnostics?.completed, true)
+        XCTAssertEqual(midRecoveryDiagnostics?.restoredToUnity, false)
+        XCTAssertEqual(midRecoveryDiagnostics?.rateRecoveryEndBusFrame, 28_000)
+
+        XCTAssertEqual(afterRecoveryRate ?? -1, 1.0, accuracy: 1e-4)
+        XCTAssertNil(afterRecoveryRamp)
+        XCTAssertEqual(afterRecoveryClockRate ?? -1, 1.0, accuracy: 0.01)
+        XCTAssertEqual(afterRecoveryDiagnostics?.restoredToUnity, true)
+        XCTAssertEqual(afterRecoveryDiagnostics?.rateRecoveryDuration ?? -1, 1.5, accuracy: 1e-12)
+        XCTAssertEqual(afterRecoveryDiagnostics?.rateRecoveryEndBusFrame, 28_000)
+        XCTAssertTrue(context.bus.mixer.decks[1].playbackRateSteps.isEmpty)
+
+        XCTAssertEqual(left[0], 0.25, accuracy: 1e-4)
+        XCTAssertTrue(left.allSatisfy(\.isFinite))
+        XCTAssertEqual(context.recorder.count(of: .transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 1
+        )), 1)
+        XCTAssertEqual(context.recorder.count(of: .transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )), 1)
+        let stopped = await waitUntil(timeout: 5.0) {
+            context.player.state == .stopped
+        }
+        XCTAssertTrue(stopped)
+        XCTAssertNil(context.player.transition)
+        XCTAssertTrue(context.bus.mixer.decks[0].playbackRateRamp == nil)
+        XCTAssertTrue(context.bus.mixer.decks[1].playbackRateRamp == nil)
+    }
+
     func testRealMixerCrossfadeMatchesEqualPowerAndHandsOffExactly() async throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

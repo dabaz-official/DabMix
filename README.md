@@ -8,8 +8,9 @@ for transitions between tracks on iOS and macOS.
 > frame-scheduled player integration), Milestone 4A (beat-matched crossfade
 > with per-deck pitch-preserving rate), optional PCM-reader analysis input,
 > bounded-memory streaming analysis, transition-rate diagnostics, DabPlayer
-> 1.6.0 full-entry prefetched reader reuse/source preflight, and Milestone 4B
-> low-pass filter-sweep crossfades are implemented. Other smart DSP remains
+> 1.6.0 full-entry prefetched reader reuse/source preflight, Milestone 4B
+> low-pass filter-sweep crossfades, and Milestone 4C opt-in gradual
+> post-transition rate recovery are implemented. Other smart DSP remains
 > future work. See [`docs/interface.md`](docs/interface.md) for the public
 > contract.
 
@@ -32,6 +33,9 @@ DabMix owns:
 - Milestone 4B opt-in low-pass filter-sweep planning and per-deck bus-frame
   filter automation during accepted smart transitions, with deterministic
   planning fallback and diagnostics
+- Milestone 4C opt-in gradual post-transition rate recovery from the
+  beat-matched incoming rate back to `1.0` with bounded media coverage and
+  recovery lifecycle/diagnostics
 - optional decoded-PCM reader input from DabPlayer for host-invoked track
   analysis (active/prefetched attach or standalone decode), with `.fullEntry`
   prefetched decode-ahead reuse, `probePCMEntry` source preflight, cache, and
@@ -45,7 +49,7 @@ DabMix deliberately does not own:
 
 ## Dependency
 
-- `DabPlayer` pinned at `1e3dd742544ced35eab71a5f329acc5e67004371` in
+- `DabPlayer` pinned at `3e9bc7d973e0cede8f55d6f95dae0f51865312b1` in
   `Package.swift` and `Package.resolved`
 
 ## Commands
@@ -90,5 +94,7 @@ DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh
   — architecture decision for DabPlayer 1.6.0 full-entry prefetched reader reuse and source preflight adoption
 - [`docs/adr/0008-filter-sweep-crossfades.md`](docs/adr/0008-filter-sweep-crossfades.md)
   — architecture decision for Milestone 4B filter-sweep planning and per-deck filter automation
+- [`docs/adr/0009-gradual-rate-recovery.md`](docs/adr/0009-gradual-rate-recovery.md)
+  — architecture decision for Milestone 4C gradual post-transition rate recovery
 - [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
   recorded hardware validation results and limits

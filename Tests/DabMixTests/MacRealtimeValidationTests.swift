@@ -588,4 +588,245 @@ final class MacRealtimeValidationTests: XCTestCase {
                 + "tapFrames=\(tap.frames) tapPeak=\(tap.peak)"
         )
     }
+
+    func testRealtimeBeatMatchRateRecoveryFilterAndNaturalEnd() async throws {
+        try requireMacRealtimeValidation()
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeToneFLAC(
+            named: "rt-recovery-a.flac",
+            frequency: 3_000,
+            amplitude: 0.25,
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeToneFLAC(
+            named: "rt-recovery-b.flac",
+            frequency: 4_000,
+            amplitude: 0.5,
+            duration: 3.0,
+            in: directory
+        )
+        let outgoing = makeAnalysis(
+            key: "a",
+            bpm: 126,
+            beatTimes: [0.5, 1.0],
+            duration: 1.5
+        )
+        let incoming = makeAnalysis(
+            key: "b",
+            bpm: 120,
+            beatTimes: [0],
+            duration: 3.0
+        )
+        let plan = BeatMatchPlanner(
+            configuration: BeatMatchConfiguration(rateRecoveryDuration: 1.5)
+        ).plan(BeatMatchPlanningInput(
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming,
+            outgoingDuration: 1.5,
+            incomingDuration: 3.0,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(plan.strategy, .beatMatchedCrossfade)
+        let expectedRate = try XCTUnwrap(plan.incomingPlaybackRate)
+        XCTAssertEqual(expectedRate, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(plan.startTime, 0.5)
+        XCTAssertEqual(plan.duration ?? -1, 1.0, accuracy: 1e-12)
+        XCTAssertEqual(plan.rateRecoveryDuration ?? -1, 1.5, accuracy: 1e-12)
+        let filterPlan = FilterSweepPlanner().plan(FilterSweepPlanningInput(
+            beatMatchPlan: plan,
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming
+        ))
+        XCTAssertEqual(filterPlan.strategy, .lowPassSweep)
+
+        let configuration = DabMixConfiguration(
+            crossfadeSeconds: 6,
+            player: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 0.5,
+                outputSampleRate: nil,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            )
+        )
+        let player = DabMixPlayer(configuration: configuration)
+        player.volume = 0.05
+        let recorder = RealtimeMixEventRecorder()
+        player.delegate = recorder
+
+        let bus = try XCTUnwrap(player.bus as? DabMixerBus)
+        let mixer = bus.mixer
+        let outputSampleRate = mixer.sampleRate
+        let deckA = mixer.decks[0]
+        let deckB = mixer.decks[1]
+        let tapCounter = RealtimeTapCounter()
+        mixer.audioTap = { left, right, count, _ in
+            tapCounter.record(left: left, right: right, count: count)
+        }
+        defer {
+            mixer.audioTap = nil
+            player.stop()
+        }
+
+        let start = realtimeNow()
+        player.play(AudioEntry(id: "a", source: .file(url: urlA)))
+        let startedA = await waitUntil(timeout: 5.0) {
+            player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        let startupLatency = realtimeNow() - start
+        let startedAt = realtimeNow()
+
+        player.replaceUpcoming(
+            [AudioEntry(id: "b", source: .file(url: urlB))],
+            beatMatchPlan: plan,
+            filterSweepPlan: filterPlan
+        )
+        let preloaded = await waitUntil(timeout: 5.0) {
+            if let preload = player.preload, case .ready = preload.phase {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(preloaded)
+        let preloadLatency = realtimeNow() - startedAt
+
+        var underrunSamples = 0
+        func sampleUnderruns() {
+            if deckA.lastRenderUnderrun || deckB.lastRenderUnderrun || mixer.lastRenderUnderrun {
+                underrunSamples += 1
+            }
+        }
+
+        let began = await waitUntil(timeout: 6.0) {
+            sampleUnderruns()
+            return recorder.transitionBeganTime != nil
+        }
+        XCTAssertTrue(began)
+        _ = try XCTUnwrap(recorder.transitionBeganTime)
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+        sampleUnderruns()
+        let midFadeRate = deckB.playbackRate
+        let midFadeClock = deckB.clock()
+        let midFadeRamp = deckB.playbackRateRamp
+        let activeDiagnostics = player.transitionDiagnostics
+        let midFadeIncomingFilterPoints = deckB.filterPoints
+
+        let ended = await waitUntil(timeout: 5.0) {
+            sampleUnderruns()
+            return recorder.transitionEndedTime != nil
+        }
+        XCTAssertTrue(ended)
+        sampleUnderruns()
+        let endedFadeDiagnostics = player.transitionDiagnostics
+        let postFadeScalarRate = deckB.playbackRate
+        let postFadeRamp = deckB.playbackRateRamp
+        let postFadeOutgoingFilterCount = deckA.filterPoints.count
+        let postFadeIncomingFilterCount = deckB.filterPoints.count
+
+        let recoveryCompleted = await waitUntil(timeout: 5.0) {
+            sampleUnderruns()
+            return player.transitionDiagnostics?.restoredToUnity == true
+        }
+        XCTAssertTrue(recoveryCompleted)
+        let recoveryCompletedAt = realtimeNow()
+        sampleUnderruns()
+        let recoveredDiagnostics = player.transitionDiagnostics
+        let recoveredScalarRate = deckB.playbackRate
+        let recoveredRamp = deckB.playbackRateRamp
+        let recoveredSteps = deckB.playbackRateSteps
+        let recoveredClock = deckB.clock()
+
+        let stopped = await waitUntil(timeout: 6.0) {
+            sampleUnderruns()
+            return player.state == .stopped
+        }
+        XCTAssertTrue(stopped)
+        let stoppedAt = realtimeNow()
+        let totalFromStart = stoppedAt - startedAt
+        let recoveryElapsed = recoveryCompletedAt
+            - (recorder.transitionEndedTime ?? recoveryCompletedAt)
+        let tap = tapCounter.snapshot
+
+        let expectedRecoveryFrames = Int64((1.5 * outputSampleRate).rounded())
+        let endBusFrame = activeDiagnostics?.endBusFrame ?? -1
+        let expectedRamp = DeckPlaybackRateRamp(
+            startBusFrame: endBusFrame,
+            endBusFrame: endBusFrame + expectedRecoveryFrames,
+            startRate: Float(expectedRate),
+            endRate: 1.0
+        )
+
+        XCTAssertLessThan(startupLatency, 1.0)
+        XCTAssertLessThan(preloadLatency, 2.0)
+        XCTAssertEqual(midFadeRate, Float(expectedRate), accuracy: 1e-4)
+        XCTAssertEqual(midFadeClock?.playbackRate ?? -1, expectedRate, accuracy: 0.02)
+        XCTAssertEqual(midFadeRamp, expectedRamp)
+        XCTAssertEqual(activeDiagnostics?.filterSweepApplied, true)
+        XCTAssertEqual(activeDiagnostics?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertEqual(midFadeIncomingFilterPoints.count, 3)
+        XCTAssertEqual(activeDiagnostics?.rateRecoveryDuration ?? -1, 1.5, accuracy: 1e-12)
+        XCTAssertEqual(
+            activeDiagnostics?.rateRecoveryEndBusFrame,
+            endBusFrame + expectedRecoveryFrames
+        )
+        XCTAssertEqual(activeDiagnostics?.restoredToUnity, false)
+        XCTAssertEqual(endedFadeDiagnostics?.completed, true)
+        XCTAssertEqual(endedFadeDiagnostics?.restoredToUnity, false)
+        XCTAssertEqual(endedFadeDiagnostics?.rateRecoveryDuration ?? -1, 1.5, accuracy: 1e-12)
+        XCTAssertEqual(
+            endedFadeDiagnostics?.rateRecoveryEndBusFrame,
+            endBusFrame + expectedRecoveryFrames
+        )
+        XCTAssertEqual(postFadeScalarRate, Float(expectedRate), accuracy: 1e-4)
+        XCTAssertEqual(postFadeRamp, expectedRamp)
+        XCTAssertEqual(postFadeOutgoingFilterCount, 0)
+        XCTAssertEqual(postFadeIncomingFilterCount, 0)
+        XCTAssertEqual(recoveredDiagnostics?.restoredToUnity, true)
+        XCTAssertEqual(recoveredDiagnostics?.completed, true)
+        XCTAssertEqual(recoveredDiagnostics?.filterSweepApplied, true)
+        XCTAssertEqual(recoveredDiagnostics?.rateRecoveryDuration ?? -1, 1.5, accuracy: 1e-12)
+        XCTAssertEqual(
+            recoveredDiagnostics?.rateRecoveryEndBusFrame,
+            endBusFrame + expectedRecoveryFrames
+        )
+        XCTAssertEqual(recoveredScalarRate, 1.0, accuracy: 1e-4)
+        XCTAssertNil(recoveredRamp)
+        XCTAssertTrue(recoveredSteps.isEmpty)
+        XCTAssertEqual(recoveredClock?.playbackRate ?? -1, 1.0, accuracy: 0.02)
+        XCTAssertEqual(underrunSamples, 0)
+        XCTAssertEqual(recorder.count(of: .transitionBegan(
+            fromEntryID: "a",
+            toEntryID: "b",
+            duration: 1
+        )), 1)
+        XCTAssertEqual(recorder.count(of: .transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )), 1)
+        XCTAssertTrue(recorder.events.contains(.currentEntryChanged(entryID: "b")))
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        XCTAssertGreaterThan(tap.callbacks, 0)
+        XCTAssertGreaterThan(tap.frames, 0)
+        XCTAssertGreaterThan(tap.peak, 0.002)
+        print(
+            "DABMIX_REALTIME rateRecovery outputRate=\(outputSampleRate) "
+                + "startupMs=\(startupLatency * 1000) "
+                + "preloadMs=\(preloadLatency * 1000) "
+                + "midRate=\(midFadeRate) midClockRate=\(midFadeClock?.playbackRate ?? -1) "
+                + "recoveryDuration=\(activeDiagnostics?.rateRecoveryDuration ?? -1) "
+                + "recoveryFrames=\(expectedRecoveryFrames) "
+                + "filterCutoff=\(activeDiagnostics?.filterSweepMinimumCutoffHz ?? -1) "
+                + "postFadeScalarRate=\(postFadeScalarRate) "
+                + "recoveryCompletionSec=\(recoveryElapsed) "
+                + "recoveredRate=\(recoveredScalarRate) "
+                + "totalFromStartSec=\(totalFromStart) "
+                + "underrunSamples=\(underrunSamples) tapCallbacks=\(tap.callbacks) "
+                + "tapFrames=\(tap.frames) tapPeak=\(tap.peak)"
+        )
+    }
 }

@@ -247,19 +247,33 @@ private final class OfflineDeck: DabMixDeck {
     }
 
     var playbackRate: Float = 1 {
-        didSet { playbackRateSteps = [] }
+        didSet {
+            playbackRateSteps = []
+            playbackRateRamp = nil
+        }
     }
     private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
+    private(set) var playbackRateRamp: DeckPlaybackRateRamp?
     private(set) var filterPoints: [DeckFilterPoint] = []
 
     func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
         let point = DeckPlaybackRatePoint(busFrame: frame, rate: rate)
+        playbackRateRamp = nil
         if let index = playbackRateSteps.firstIndex(where: { $0.busFrame == point.busFrame }) {
             playbackRateSteps[index] = point
         } else {
             playbackRateSteps.append(point)
             playbackRateSteps.sort { $0.busFrame < $1.busFrame }
         }
+    }
+
+    func setPlaybackRateRamp(_ ramp: DeckPlaybackRateRamp) {
+        playbackRateSteps = []
+        playbackRateRamp = ramp
+    }
+
+    func clearPlaybackRateRamp() {
+        playbackRateRamp = nil
     }
 
     func setFilterPoints(_ points: [DeckFilterPoint]) {
@@ -276,6 +290,7 @@ private final class OfflineDeck: DabMixDeck {
         render.envelope = nil
         render.resetPlayback()
         filterPoints = []
+        playbackRateRamp = nil
         currentEntry = entry
         duration = clip.duration
         isSeekable = clip.isSeekable
@@ -295,6 +310,7 @@ private final class OfflineDeck: DabMixDeck {
         render.envelope = nil
         render.resetPlayback()
         filterPoints = []
+        playbackRateRamp = nil
         let startTime = time.isFinite ? max(0, time) : 0
         let startFrame = Int64((startTime * bus.sampleRate).rounded())
         render.framePosition = min(max(startFrame, 0), Int64(max(0, clip.samples.count - 1)))
@@ -340,6 +356,7 @@ private final class OfflineDeck: DabMixDeck {
         render.resetPlayback()
         render.samples = []
         filterPoints = []
+        playbackRateRamp = nil
         currentEntry = nil
         duration = 0
         state = .stopped
@@ -352,6 +369,7 @@ private final class OfflineDeck: DabMixDeck {
         render.samples = []
         render.envelope = nil
         filterPoints = []
+        playbackRateRamp = nil
         currentEntry = nil
         duration = 0
         isSeekable = true
@@ -362,6 +380,7 @@ private final class OfflineDeck: DabMixDeck {
 
     func seek(to time: TimeInterval) {
         filterPoints = []
+        playbackRateRamp = nil
         let requested = time.isFinite ? max(0, time) : 0
         let frame = min(
             Int64((requested * bus.sampleRate).rounded()),
@@ -387,6 +406,7 @@ private final class OfflineDeck: DabMixDeck {
     func reportEnded() {
         guard let entry = currentEntry else { return }
         filterPoints = []
+        playbackRateRamp = nil
         state = .ended(entryID: entry.id)
         emit(.progress(DeckProgress(
             currentTime: currentTime,

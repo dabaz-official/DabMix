@@ -61,7 +61,9 @@ public struct DabMixTransitionDiagnostics: Sendable, Equatable {
     public let endBusFrame: Int64
     /// Shared-bus frame at which a restore to `1.0` was scheduled; `nil` when
     /// no beat-match rate was applied. For beat-matched transitions this
-    /// equals ``endBusFrame``.
+    /// equals ``endBusFrame`` (the restore ramp begins there when
+    /// ``rateRecoveryDuration`` is non-nil, or the abrupt step applies there
+    /// otherwise).
     public let rateRestoreBusFrame: Int64?
     /// Whether the transition schedule is currently active.
     public let isActive: Bool
@@ -70,7 +72,10 @@ public struct DabMixTransitionDiagnostics: Sendable, Equatable {
     public let completed: Bool?
     /// Whether the player has finished or cancelled the transition and reset
     /// the incoming deck's scalar playback rate to `1.0` (clearing scheduled
-    /// rate steps). `false` while active.
+    /// rate steps/ramp). `false` while active, and also `false` at
+    /// `transitionEnded` while a gradual post-transition recovery ramp is
+    /// still running; it becomes `true` (and updates `transitionDiagnostics`)
+    /// when recovery completes or is cancelled/forced to unity.
     public let restoredToUnity: Bool
     /// Whether a low-pass filter sweep was scheduled for this transition.
     /// `false` for configured/AutoMix fallback, gapless/fresh paths, or
@@ -79,6 +84,34 @@ public struct DabMixTransitionDiagnostics: Sendable, Equatable {
     /// Minimum low-pass cutoff in Hz applied by the filter sweep, or `nil`
     /// when no filter sweep was applied.
     public let filterSweepMinimumCutoffHz: Double?
+    /// Effective gradual post-transition rate-recovery window in seconds, or
+    /// `nil` when recovery was not scheduled (configured `0`, rate `1.0`,
+    /// fallback, or invalid/insufficient incoming media).
+    public let rateRecoveryDuration: TimeInterval?
+    /// Shared-bus frame at which the gradual rate-recovery ramp reaches
+    /// `1.0`, or `nil` when no recovery was scheduled.
+    public let rateRecoveryEndBusFrame: Int64?
+
+    internal func updating(
+        completed: Bool? = nil,
+        restoredToUnity: Bool? = nil
+    ) -> DabMixTransitionDiagnostics {
+        DabMixTransitionDiagnostics(
+            fromEntryID: fromEntryID,
+            toEntryID: toEntryID,
+            incomingPlaybackRate: incomingPlaybackRate,
+            startBusFrame: startBusFrame,
+            endBusFrame: endBusFrame,
+            rateRestoreBusFrame: rateRestoreBusFrame,
+            isActive: isActive,
+            completed: completed ?? self.completed,
+            restoredToUnity: restoredToUnity ?? self.restoredToUnity,
+            filterSweepApplied: filterSweepApplied,
+            filterSweepMinimumCutoffHz: filterSweepMinimumCutoffHz,
+            rateRecoveryDuration: rateRecoveryDuration,
+            rateRecoveryEndBusFrame: rateRecoveryEndBusFrame
+        )
+    }
 }
 
 /// Receives ``DabMixPlayerEvent`` values in order on the main actor.
@@ -169,6 +202,8 @@ public final class DabMixPlayer {
     /// The active crossfade, if any. During a transition `activeDeckIndex` is
     /// the incoming deck and the outgoing deck keeps fading underneath it.
     var transition: ActiveTransition?
+    /// Active post-transition gradual rate recovery on the incoming deck.
+    var rateRecovery: RateRecoveryState?
     var activeDeckIndex: Int?
     /// The logical entry last announced through `currentEntryChanged`.
     var announcedEntryID: String?
@@ -201,6 +236,14 @@ public final class DabMixPlayer {
         let fadeDuration: TimeInterval
         let incomingPlaybackRate: Double?
         let filterSweepMinimumCutoffHz: Double?
+        let rateRecoveryDuration: TimeInterval?
+        let rateRecoveryEndBusFrame: Int64?
+    }
+
+    struct RateRecoveryState {
+        let deckIndex: Int
+        let endBusFrame: Int64
+        let duration: TimeInterval
     }
 
     /// Creates a player using one shared `DabMixer` with two public decks.
@@ -415,6 +458,7 @@ public final class DabMixPlayer {
         if transition != nil {
             finishTransition(completed: false)
         }
+        cancelRateRecovery()
         if preload?.scheduledStartBusFrame != nil {
             clearPreload()
         }
@@ -470,6 +514,7 @@ public final class DabMixPlayer {
     func resetSession(clearUpcoming: Bool) {
         activeDeckIndex = nil
         transition = nil
+        rateRecovery = nil
         transitionDiagnostics = nil
         preload = nil
         announcedEntryID = nil

@@ -4,11 +4,12 @@
 > analysis), Milestone 3 (AutoMix planning and frame-scheduled player
 > integration), Milestone 4A (beat-matched crossfade with per-deck
 > pitch-preserving rate), Milestone 4B (opt-in low-pass filter-sweep
-> crossfades), optional PCM-reader analysis input, bounded-memory streaming
-> analysis, transition-rate diagnostics, and DabPlayer 1.6.0 full-entry
-> prefetched reader reuse/source preflight adoption are implemented against
-> DabPlayer `1e3dd742544ced35eab71a5f329acc5e67004371`. Other smart DSP and
-> EQ/filter features beyond §14 remain future work. The project contract in
+> crossfades), Milestone 4C (opt-in gradual post-transition rate recovery),
+> optional PCM-reader analysis input, bounded-memory streaming analysis,
+> transition-rate diagnostics, and DabPlayer 1.6.0 full-entry prefetched reader
+> reuse/source preflight adoption are implemented against DabPlayer
+> `3e9bc7d973e0cede8f55d6f95dae0f51865312b1` (v1.8.0). Other smart DSP beyond
+> §14/§15 remain future work. The project contract in
 > [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
 > public behavior and limits of the current implementation.
 
@@ -47,7 +48,7 @@ audio content or caller-supplied identifiers (see §7).
 
 ## 2. DabPlayer dependency and public API used
 
-DabPlayer pin: `1e3dd742544ced35eab71a5f329acc5e67004371` (recorded in
+DabPlayer pin: `3e9bc7d973e0cede8f55d6f95dae0f51865312b1` (recorded in
 `Package.swift`, `Package.resolved`, and `AGENTS.md`).
 
 DabMix uses the additive public multi-deck surface from DabPlayer:
@@ -59,6 +60,10 @@ DabMix uses the additive public multi-deck surface from DabPlayer:
   `DabDeck.playbackRateSteps`, `DabDeck.setPlaybackRate(_:atBusFrame:)`, and
   `DabDeck.clearPlaybackRateSchedule()` (per-deck pitch-preserving WSOLA
   rate, `0.25...4.0`, bus-frame scheduled; see §13.1 and ADR 0004)
+- `DeckPlaybackRateRamp`, `DabDeck.playbackRateRamp`,
+  `DabDeck.setPlaybackRateRamp(_:)`, and `DabDeck.clearPlaybackRateRamp()`
+  (per-deck continuous linear playback-rate ramp automation on absolute bus
+  frames; see §15.1 and DabPlayer ADR 0008)
 - `DeckFilterPoint`, `DabDeck.filterPoints`,
   `DabDeck.setFilterPoints(_:)`, and `DabDeck.clearFilterPoints()` (per-deck
   stereo low-pass filter automation on absolute bus frames; see §14.1 and
@@ -92,7 +97,7 @@ Events are delivered in order on the main actor.
 
 ```swift
 public enum DabMix {
-    public static let version = "0.8.0"
+    public static let version = "0.9.0"
 }
 
 public struct DabMixConfiguration: Sendable, Equatable {
@@ -811,11 +816,10 @@ public struct AutoMixPlanner: Sendable {
 
 ## 10. Later milestones (not implemented)
 
-- **Further smart DSP beyond Milestone 4B:** arbitrary EQ bands/shelves/boosts,
+- **Further smart DSP beyond Milestone 4C:** arbitrary EQ bands/shelves/boosts,
   per-deck custom effect chains, key shifting, outgoing-deck tempo changes,
-  gradual rate ramps, incoming start-offset/beat-phase selection, and
-  per-frequency energy adaptation remain future work beyond §14's opt-in
-  low-pass filter sweep.
+  incoming start-offset/beat-phase selection, and per-frequency energy
+  adaptation remain future work beyond §14/§15.
 - **Incoming start-offset or beat-phase planning beyond 4A:** current AutoMix
   plans start on outgoing beats; 4A beat matching aligns beat pairs through
   the incoming rate and computed start while incoming always starts at frame
@@ -842,13 +846,15 @@ public struct AutoMixPlanner: Sendable {
   full-entry prefetched reader/source-preflight adoption and additive
   `probePCMEntry` moved it to `0.7.0`; Milestone 4B filter-sweep planning,
   per-deck filter automation adoption (DabPlayer 1.7.0 pin), staging overloads,
-  and diagnostics fields move it to `0.8.0`.
+  and diagnostics fields moved it to `0.8.0`; Milestone 4C gradual rate
+  recovery planning/player adoption and DabPlayer 1.8.0 continuous rate-ramp
+  pin adoption move it to `0.9.0`.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 81 offline tests pass locally; 2 gated macOS
+- **Current test coverage:** 89 offline tests pass locally; 3 gated macOS
   hardware validation tests are skipped by default and pass with
   `DABMIX_MAC_REALTIME_VALIDATION=1` (see
   [`macos-realtime-validation.md`](macos-realtime-validation.md)).
@@ -875,6 +881,10 @@ public struct AutoMixPlanner: Sendable {
     priority, cutoff/confidence clamping, timing bounds/read-head
     filtering, energy confidence/content gates, provenance, confidence, and
     determinism.
+  - `RateRecoveryTests` covers disabled-by-default recovery, configuration
+    clamping (`0...12`, non-finite ->0), accepted beat-match effective recovery
+    and remaining-media clamping, rate-`1.0`/fallback/configured nil recovery,
+    determinism, and preservation of existing plan fields/provenance.
   - `ManualRenderingTests` drives `DabMixPlayer` through an AVAudioEngine
     offline manual-rendering bus (`DabMixBus` test implementation) and checks
     rendered PCM samples for equal-power crossfade per frame, exact overlap
@@ -899,7 +909,10 @@ public struct AutoMixPlanner: Sendable {
     real `DabMixer` manual-rendering filter-sweep checks: pre-fade/post-fade
     sample-exact bypass, high-frequency attenuation with open-to-minimum cutoff
     sweep, diagnostics/deck-point cleanup, and filter + WSOLA beat-match rate
-    restore with finite stereo output.
+    restore with finite stereo output, plus Milestone 4C gradual-rate-recovery
+    checks: exact ramp endpoints, mid-fade constant rate, post-fade linear ramp
+    clock progression, scalar/ramp hold until recovery completion, recovery
+    settlement and diagnostics, natural end, and filter/rate coexistence.
   - `StreamingAnalysisTests` verifies arbitrary chunk boundaries produce the
     same analysis as full-array input and a 9-minute incremental stream stays
     within the bounded 256-frame key buffer while producing expected duration,
@@ -937,7 +950,12 @@ public struct AutoMixPlanner: Sendable {
     and cleanup, rate/clock restore, events, tap PCM, underruns, and natural
     end; three consecutive hardware runs passed on AirPods Pro 48 kHz (with
     non-silent tap verification; subjective sweep listening confirmation not
-    separately recorded). See
+    separately recorded). The 4C rate-recovery case adds a 1.5 s linear
+    recovery to a beat-matched + filter-sweep transition, checks mid-fade
+    constant rate, ramp endpoints, post-fade scalar hold/diagnostics, recovery
+    completion/settlement, filter cleanup, events, tap PCM, underruns, and
+    natural end; three consecutive hardware runs passed on MacBook Pro
+    Speakers 44.1 kHz with zero sampled underruns. See
     [`macos-realtime-validation.md`](macos-realtime-validation.md).
 - **Unknown-duration fallback coverage:** the sample-level unknown-duration
   fallback check lives in the injected-bus `ManualRenderingTests`; the
@@ -1038,16 +1056,33 @@ public struct AutoMixPlanner: Sendable {
   bypass/finite boundaries and recomputes biquad coefficients per output frame
   during sweeps; filtering changes spectral balance/loudness during the fade
   (no makeup gain) and is scheduled only on accepted smart transition
-  schedules. Filter plans are not content-key checked, remain host-paired, and
-  are content-key checked. Real-time hardware validation of filter sweeps
+  schedules. Filter plans are not content-key checked and remain host-paired.
+  Real-time hardware validation of filter sweeps
   passed three consecutive runs on AirPods Pro 48 kHz with zero sampled
   underruns and non-silent tap output; iOS devices, built-in 44.1 kHz
   speakers, route switches during sweeps, CPU/thermal profiling, and
   subjective sweep listening confirmation remain follow-up (manual-rendering
   real-mixer plus fake-deck tests cover the DSP/planning contract). No
   arbitrary effect chains, key
-  shift, outgoing tempo change, gradual rate ramp, incoming offset, or
-  energy-adaptive sweep shape is included.
+  shift, outgoing tempo change, incoming offset, or energy-adaptive sweep
+  shape is included; gradual rate recovery is implemented in §15.
+- **Milestone 4C rate-recovery limits:** gradual recovery is an opt-in linear
+  two-endpoint ramp (`BeatMatchConfiguration.rateRecoveryDuration` default
+  `0`, clamped `0...12` s) applied only to accepted beat-matched plans with a
+  non-1.0 rate; effective duration is clamped to remaining incoming media
+  after fade coverage. Invalid actual media coverage falls back to 4A abrupt
+  restore; recovery is nil for rate `1.0`, fallback/configured plans, and zero
+  duration. The player cancels active recovery before scheduling a new
+  crossfade and waits for recovery completion before gapless handoff;
+  pause/resume follows DabPlayer absolute bus-frame semantics (shared bus
+  frames may advance while paused). `transitionEnded(completed: true)` may be
+  emitted with `restoredToUnity == false` while recovery continues; diagnostics
+  updates to true on recovery completion/cancel. No curved/multi-segment
+  recovery profiles, outgoing tempo changes, key shift, adaptive recovery
+  duration, or incoming offset are included. Gated macOS hardware validation
+  passed 3 consecutive runs on built-in 44.1 kHz speakers (0 sampled
+  underruns); iOS device/CPU/thermal and subjective listening checks remain
+  follow-up.
 
 ## 13. Milestone 4A — Beat-matched transitions (implemented)
 
@@ -1592,5 +1627,264 @@ public let filterSweepMinimumCutoffHz: Double?
   when no filter plan is supplied or accepted.
 - Deferred beyond 4B: arbitrary EQ bands/shelves/boosts, host-supplied effect
   chains/custom `AVAudioUnit`s, key shifting, outgoing-deck tempo changes,
-  gradual rate ramps, incoming start-offset/beat-phase selection, automatic
-  analysis/planning, and per-frequency energy adaptation of the sweep shape.
+  incoming start-offset/beat-phase selection, automatic analysis/planning, and
+  per-frequency energy adaptation of the sweep shape. Gradual post-transition
+  rate recovery is implemented separately in §15 (Milestone 4C).
+
+## 15. Milestone 4C — Gradual post-transition rate recovery (implemented)
+
+Milestone 4C is implemented in `0.9.0` against DabPlayer
+`3e9bc7d973e0cede8f55d6f95dae0f51865312b1` (v1.8.0); see
+[`docs/adr/0009-gradual-rate-recovery.md`](adr/0009-gradual-rate-recovery.md)
+and DabPlayer's ADR 0008. Existing 4A/4B abrupt restore at the transition end
+frame remains the guaranteed behavior when recovery is disabled, absent,
+invalid, or unsupported.
+
+Milestone 4C fixes the residual tempo discontinuity of beat-matched
+transitions: during the overlap the incoming deck plays at
+`incomingPlaybackRate = outgoingBPM / incomingBPM`; at the transition end frame
+4A/4B restore that deck to scalar `1.0` immediately. Milestone 4C optionally
+replaces that abrupt restore with a deterministic continuous linear ramp from
+the matched rate at the fade end back to `1.0` over a bounded recovery window
+after the fade, keeping pitch preserved. It does not change the fade duration,
+beat alignment, equal-power envelopes, filter sweep, events, or fallback
+selection.
+
+### 15.1 DabPlayer capability adopted
+
+Milestone 4C adopts DabPlayer `3e9bc7d973e0cede8f55d6f95dae0f51865312b1`
+(v1.8.0, DabPlayer ADR 0008) via the additive public continuous playback-rate
+ramp automation surface on `DabMixer`/`DabDeck`. DabMix consumes only that
+public API and never approximates ramps with main-actor timers or host step
+batches.
+
+```swift
+public struct DeckPlaybackRateRamp: Sendable, Equatable {
+    public var startBusFrame: Int64
+    public var endBusFrame: Int64
+    public var startRate: Float
+    public var endRate: Float
+    public init(
+        startBusFrame: Int64,
+        endBusFrame: Int64,
+        startRate: Float,
+        endRate: Float
+    )
+}
+// On DabDeck:
+public private(set) var playbackRateRamp: DeckPlaybackRateRamp? { get }
+public func setPlaybackRateRamp(_ ramp: DeckPlaybackRateRamp)
+public func clearPlaybackRateRamp()
+```
+
+- `DeckPlaybackRateRamp` clamps negative frames to zero and rates to
+  `DeckPlaybackRateRange` (`0.25...4.0`; non-finite rates -> `1.0`). The render
+  callback evaluates it per output frame on the absolute shared-bus timeline:
+  existing scalar/step rate before `startBusFrame`; exactly `startRate` at
+  `startBusFrame`; linear per-frame interpolation in between; exactly `endRate`
+  at `endBusFrame`; `endRate` held afterward. Degenerate ramps
+  (`endBusFrame <= startBusFrame`) apply `endRate` as a step at start.
+- The exact per-output-frame effective rate is accumulated into the media
+  ruler in double precision (not a block approximation), so `currentTime`/
+  `renderedTime`/`renderedFrame`/`duration`/`DeckProgress`/deck clock
+  `renderedTime` and natural-end timing follow the ramp integral. Clock anchors
+  publish the instantaneous effective rate at the last rendered frame of each
+  callback; the audio grain switch remains the streaming WSOLA
+  256-output-frame synthesis block boundary (~5.8 ms at 44.1 kHz) with ADR 0004
+  lookahead/underrun limits and pitch preservation.
+- Continuous ramps and discrete `playbackRateSteps` are mutually exclusive
+  through the public API: `setPlaybackRateRamp` replaces prior ramp and clears
+  steps; `setPlaybackRate(_:atBusFrame:)` clears any ramp; scalar
+  `playbackRate = ...` writes scalar first then clears both steps/ramp;
+  `clearPlaybackRateSchedule()` clears both; `clearPlaybackRateRamp()` clears
+  only the ramp. Host settlement after a completed recovery ramp is
+  `deck.playbackRate = 1.0` at/after `endBusFrame`: the ramp already holds
+  `1.0`, so scalar commit/ramp removal has no rate discontinuity.
+- Ramp schedule is retained across pause/resume (per DabPlayer, a paused deck's
+  media/position freezes while shared bus frames may continue; on resume the
+  ramp is evaluated at the current absolute bus frame). It is cleared by scalar
+  assignment, discrete step scheduling, explicit clear, prepare/load, seek,
+  stop, unload, terminal failure, natural end, release, and slot reuse. Filter
+  schedules and gain envelopes remain independent.
+- Render callback remains lock-free, allocation-free, and free of
+  Objective-C/actor hops; immutable ramp schedules use the existing
+  render-generation-safe retirement. DabPlayer `DeckRateRampTests` cover
+  endpoint/integral math, direct-path rate `1.0` exactness, precedence,
+  lifecycle, ramp + filter/gain/second-deck isolation, and click-free pitch
+  preservation across ±8% recovery windows.
+
+### 15.2 Public API changes
+
+```swift
+public struct BeatMatchConfiguration: Sendable, Equatable {
+    public static let defaultRateRecoveryDuration = 0.0
+    public static let rateRecoveryDurationRange = 0.0...12.0
+
+    /// Requested post-transition recovery window in seconds; `0` disables
+    /// gradual recovery (existing abrupt restore). Clamped to the range;
+    /// non-finite input becomes `0`.
+    public var rateRecoveryDuration: TimeInterval
+
+    public init(
+        maximumTempoAdjustment: Double = BeatMatchConfiguration.defaultMaximumTempoAdjustment,
+        fallback: AutoMixConfiguration = AutoMixConfiguration(),
+        rateRecoveryDuration: TimeInterval = BeatMatchConfiguration.defaultRateRecoveryDuration
+    )
+}
+
+public struct BeatMatchPlan: Sendable, Equatable {
+    // Existing fields unchanged...
+    /// Effective post-transition rate-recovery window in seconds for an
+    /// accepted beat-matched plan, or `nil` when recovery is disabled,
+    /// unnecessary (rate already 1.0), unavailable (fallback/insufficient
+    /// media), or clamped to zero.
+    public let rateRecoveryDuration: TimeInterval?
+}
+
+// Additive fields on DabMixTransitionDiagnostics:
+public let rateRecoveryDuration: TimeInterval?
+public let rateRecoveryEndBusFrame: Int64?
+```
+
+- The new plan field is additive and `rateRecoveryDuration == nil` preserves
+  existing abrupt-restore behavior. `BeatMatchConfiguration` initialization is
+  source-compatible because the new parameter has a default. Existing staging
+  overloads (`replaceUpcoming(_:beatMatchPlan:)` with or without
+  `filterSweepPlan`, and `autoMixPlan` overloads) are unchanged and carry the
+  recovery plan inside `BeatMatchPlan`; no new planner/staging overload is
+  required. Hosts opt in by configuring `BeatMatchPlanner` with a non-zero
+  `rateRecoveryDuration`.
+
+### 15.3 Planning rules
+
+- **Eligibility:** recovery is planned only for an accepted
+  `.beatMatchedCrossfade` plan with finite non-1.0 `incomingPlaybackRate`,
+  current analysis versions, finite positive incoming duration, and configured
+  `rateRecoveryDuration > 0`. Fallback plans, `.fallback` beat-match plans,
+  beat-aligned AutoMix-only plans (no rate change), rate `1.0`, and configured
+  `0` produce `rateRecoveryDuration == nil`.
+- **Duration clamping/coverage:** the fade consumes
+  `incomingPlaybackRate * fadeDuration` incoming media seconds. Remaining
+  media after the fade is
+  `availableMedia = max(0, incomingDuration - incomingPlaybackRate * fadeDuration)`.
+  For a linear rate ramp from `incomingPlaybackRate` to `1.0`, average rate
+  during recovery is `(incomingPlaybackRate + 1) / 2`, so the maximum recovery
+  duration fitting before natural end is
+  `maxRecoveryDuration = availableMedia / ((incomingPlaybackRate + 1) / 2)`.
+  The plan records
+  `rateRecoveryDuration = min(configured, maxRecoveryDuration)`. If that
+  effective value is non-finite or `<= 0`, the field is `nil` (abrupt restore).
+- **Determinism/provenance:** `BeatMatchPlan.confidence`, `startTime`,
+  `duration`, `incomingPlaybackRate`, `fallbackPlan`, and algorithm provenance
+  rules are unchanged. Planning is pure/synchronous/off-render and never
+  performs I/O, decoding, or analysis. The planner has no future-track
+  knowledge; a later transition on the incoming track may start before a long
+  recovery would finish (see player cancellation rule below).
+
+### 15.4 Player application and lifecycle
+
+- **Ramp scheduling:** when an accepted beat-match plan with a
+  `rateRecoveryDuration` starts and is applied:
+  - during the fade the incoming deck plays at constant `incomingPlaybackRate`
+    as in 4A;
+  - at the exact transition end bus frame the player publishes a continuous
+    rate ramp on the incoming deck from `incomingPlaybackRate` to `1.0` over
+    `recoveryFrames = round(rateRecoveryDuration * sampleRate)` output frames,
+    ending at `recoveryEndBusFrame = endBusFrame + recoveryFrames`;
+  - the ramp is validated against the incoming deck's actual media duration:
+    `incomingPlaybackRate * fadeFrames +
+    recoveryFrames * (incomingPlaybackRate + 1) / 2 <= incomingFrames + 1`
+    (within one-frame tolerance). If invalid (`recoveryFrames < 1` or media
+    insufficient), the transition still applies normally and falls back to the
+    existing exact abrupt restore step at `endBusFrame`. The plan's incoming
+    rate/fallback/time schedule is otherwise unchanged.
+  - outgoing deck remains rate `1.0`; gain envelopes, filter sweep points/
+    bypass, logical entry, events, and transition timing are unchanged.
+- **Transition finish with recovery:** at the fade end the outgoing deck stops
+  and envelopes clear as usual; the incoming deck keeps its recovery ramp
+  active (the player does not reset scalar `playbackRate = 1` at that moment).
+  The player records active recovery state through `recoveryEndBusFrame`; the
+  main-actor tick (still running while the incoming deck plays) detects
+  `bus.renderedFrames >= recoveryEndBusFrame`, commits `playbackRate = 1.0`
+  (clearing the ramp; the ramp already holds `1.0` so no discontinuity), and
+  updates diagnostics `restoredToUnity = true`. If the bus frame is already at
+  or beyond `recoveryEndBusFrame` when the fade is reconciled (for example a
+  large render chunk), the player settles scalar `1.0` immediately at finish.
+  Rate is held at `1.0` from the ramp end frame even before tick reconciliation.
+- **Diagnostics:**
+  - `transitionDiagnostics.rateRecoveryDuration` and
+    `rateRecoveryEndBusFrame` are populated when recovery is scheduled and
+    retained through the ended diagnostics; `nil` when no recovery was
+    scheduled.
+  - For gradual recovery, `restoredToUnity` is `false` at
+    `transitionEnded(completed: true)` while the ramp is active and becomes
+    `true` when the ramp completes (or is cancelled/forced to unity), updating
+    `transitionDiagnostics` on tick. For abrupt 4A/4B restore, existing
+    behavior remains (`restoredToUnity == true` at finish/cancel).
+  - `rateRestoreBusFrame` continues to identify the bus frame where restore
+    begins (the fade end for both abrupt and gradual);
+    `rateRecoveryEndBusFrame` identifies the gradual ramp end. Diagnostics
+    remain scheduled-state observability, not hardware audio measurement.
+- **Cancellation/new activity:**
+  - transition cancellation (seek, stop, play, failure, gapless/fresh reset)
+    clears the recovery ramp and resets the deck scalar rate to `1.0`
+    immediately; no ramp survives into a replaced/stopped/released deck.
+  - If a new crossfade is about to be scheduled while a recovery ramp is still
+    active, the player cancels the active recovery first (clears the ramp and
+    sets scalar rate `1.0` at the current bus frame) before its 4A/4B
+    outgoing-rate-`1.0` scheduling math, so envelope/timeline calculations
+    remain valid; gapless handoff scheduling waits until recovery completes.
+    This can produce a small tempo snap only if a host schedules the next
+    transition before recovery completes; planner media clamping reduces this
+    window but does not know future track choices. Normal long-track playback
+    completes recovery well before the next fade.
+  - Pause/resume retains the ramp schedule/state; the ramp continues to use
+    absolute shared-bus frames per DabPlayer (paused deck media freezes, shared
+    bus frames may advance, so resume evaluates the ramp at the current bus
+    frame and recovery may settle while paused). Natural end after a fully
+    covered recovery occurs at rate `1.0` as usual; if actual media is shorter
+    than planned (stale/incorrect duration), existing natural-end/failure
+    handling applies.
+- **No render-path work:** no planning, timers, locks, allocations, or actor
+  hops enter the render callback/tick scheduling path; only immutable ramp
+  schedule publication happens on the main actor via the DabPlayer public
+  seam.
+
+### 15.5 Verification
+
+- `RateRecoveryTests`: default disabled/no recovery; configuration clamp
+  (`0...12`, non-finite -> `0`); accepted plan carries effective recovery;
+  rate `1.0`, fallback, and configured plans have nil recovery; media-coverage
+  clamping to remaining incoming duration; determinism and preservation of
+  existing beat-match fields/provenance.
+- `DabMixPlayerTests`: recovery ramp scheduled at exact
+  `endBusFrame`/`recoveryFrames`; filter sweep + recovery coexist;
+  `finishTransition` does not clear active ramp; pre-recovery-end tick keeps
+  ramp/scalar; recovery-end tick commits scalar `1.0`, clears ramp, and marks
+  `restoredToUnity`; invalid actual coverage falls back to abrupt restore;
+  seek/session reset cancel recovery and diagnostics update.
+- `RealMixerManualRenderingTests`: production `DabMixerBus` manual rendering
+  with generated local fixtures: in-fade constant rate, post-fade linear ramp
+  clock/rate progression, exact ramp endpoints, scalar hold until recovery
+  completion, recovery-end settlement/ramp clear, filter/rate interplay,
+  natural end/stopped state, finite output, and transition events.
+- `MacRealtimeValidationTests` (gated): beat-match + filter sweep + gradual
+  recovery real-time hardware run verifies mid-fade constant rate, ramp
+  endpoints/diagnostics, post-fade scalar still matched and ramp active,
+  `restoredToUnity == false` at fade-ended diagnostics, recovery completion
+  and scalar `1.0` settlement, filter cleanup, events, tap PCM,
+  underruns, and natural end. Three consecutive runs passed on MacBook Pro
+  Speakers 44.1 kHz with zero sampled underruns alongside 4A/4B hardware tests;
+  see [`macos-realtime-validation.md`](macos-realtime-validation.md).
+- TSan and generic iOS Simulator compile; no live-network dependency.
+
+### 15.6 Versioning and deferred work
+
+- Implemented as an additive minor (`0.9.0`) with the DabPlayer 1.8.0 pin bump
+  (`3e9bc7d973e0cede8f55d6f95dae0f51865312b1`) in the same adoption work;
+  `rateRecoveryDuration` defaults to `0`, preserving existing 4A/4B abrupt
+  restore behavior.
+- Deferred beyond 4C: outgoing-deck tempo changes, key shift, arbitrary
+  EQ/effect chains, incoming start-offset/beat-phase selection, automatic
+  analysis/planning, adaptive/changed filter shapes, and time-varying recovery
+  curves beyond the linear endpoint ramp.
