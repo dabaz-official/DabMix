@@ -9,8 +9,10 @@ for transitions between tracks on iOS and macOS.
 > with per-deck pitch-preserving rate), optional PCM-reader analysis input,
 > bounded-memory streaming analysis, transition-rate diagnostics, and DabPlayer
 > 1.6.0 full-entry prefetched reader reuse/source preflight are implemented.
-> EQ/filter sweeps and other smart DSP remain future work. See
-> [`docs/interface.md`](docs/interface.md) for the public contract.
+> The Milestone 4B filter-sweep transition contract is drafted in
+> `docs/interface.md` §14 (proposed, not implemented; requires a DabPlayer
+> per-deck filter automation capability). Other smart DSP remains future work.
+> See [`docs/interface.md`](docs/interface.md) for the public contract.
 
 ## Scope
 
