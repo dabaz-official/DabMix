@@ -112,6 +112,51 @@ final class RealMixerManualRenderingTests: XCTestCase {
         return url
     }
 
+    private func writeTonesFLAC(
+        named name: String,
+        tones: [(frequency: Double, amplitude: Float)],
+        duration: TimeInterval,
+        in directory: URL
+    ) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        let frameCount = Int((duration * sampleRate).rounded())
+        let format = AVAudioFormat(
+            standardFormatWithSampleRate: sampleRate,
+            channels: 2
+        )!
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatFLAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 2
+        ]
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(frameCount)
+        )!
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        for channel in 0..<2 {
+            let samples = buffer.floatChannelData![channel]
+            for index in 0..<frameCount {
+                let time = Double(index) / sampleRate
+                var value: Float = 0
+                for tone in tones {
+                    value += tone.amplitude * Float(
+                        sin(2 * Double.pi * tone.frequency * time)
+                    )
+                }
+                samples[index] = value
+            }
+        }
+        try file.write(from: buffer)
+        return url
+    }
+
     private func makeAnalysis(
         key: String,
         duration: TimeInterval,
@@ -543,6 +588,243 @@ final class RealMixerManualRenderingTests: XCTestCase {
         XCTAssertEqual(context.player.currentEntry?.id, "b")
         XCTAssertEqual(context.player.state, .playing(entryID: "b"))
         XCTAssertNil(context.player.transition)
+    }
+
+    func testRealMixerFilterSweepAttenuatesAndBypassesOutsideTransition() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeTonesFLAC(
+            named: "filter-a.flac",
+            tones: [(frequency: 1_500, amplitude: 0.25)],
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeTonesFLAC(
+            named: "filter-b.flac",
+            tones: [(frequency: 1_500, amplitude: 0.5)],
+            duration: 1.25,
+            in: directory
+        )
+        let outgoing = makeAnalysis(
+            key: "a",
+            duration: 1.5,
+            beatTimes: [0.5, 1.0]
+        )
+        let incoming = makeAnalysis(
+            key: "b",
+            duration: 1.25,
+            beatTimes: [0.25]
+        )
+        let autoPlan = AutoMixPlanner().plan(AutoMixPlanningInput(
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming,
+            outgoingDuration: 1.5,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(autoPlan.strategy, .beatAlignedCrossfade)
+        XCTAssertEqual(autoPlan.startTime, 0.5)
+        XCTAssertEqual(autoPlan.duration ?? -1, 1.0, accuracy: 1e-12)
+        let filterPlan = FilterSweepPlanner().plan(FilterSweepPlanningInput(
+            autoMixPlan: autoPlan,
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming
+        ))
+        XCTAssertEqual(filterPlan.strategy, .lowPassSweep)
+        XCTAssertEqual(filterPlan.minimumCutoffHz, 300)
+
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        context.player.replaceUpcoming(
+            [makeEntry("b", url: urlB)],
+            autoMixPlan: autoPlan,
+            filterSweepPlan: filterPlan
+        )
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+
+        let rendered = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 14_000,
+            chunk: 160
+        )
+
+        func tone(_ frequency: Double, _ amplitude: Float, frame: Int) -> Float {
+            amplitude * Float(
+                sin(2 * Double.pi * frequency * Double(frame) / sampleRate)
+            )
+        }
+        func rms(_ values: [Float], range: Range<Int>) -> Double {
+            var sum = 0.0
+            for index in range {
+                let value = Double(values[index])
+                sum += value * value
+            }
+            return sqrt(sum / Double(range.count))
+        }
+
+        let fadeStart = 4_000
+        let fadeEnd = 12_000
+        for frame in 0..<fadeStart {
+            XCTAssertEqual(
+                rendered.left[frame],
+                tone(1_500, 0.25, frame: frame),
+                accuracy: 0.002,
+                "pre-fade frame \(frame)"
+            )
+        }
+        for frame in fadeEnd..<13_900 {
+            XCTAssertEqual(
+                rendered.left[frame],
+                tone(1_500, 0.5, frame: frame - fadeStart),
+                accuracy: 0.002,
+                "bypassed post-fade frame \(frame)"
+            )
+        }
+
+        // Compare a midpoint window against the unmodified equal-power mix.
+        let midRange = 7_800..<8_200
+        let earlyRange = 4_150..<4_450
+        var unfilteredMid: [Float] = []
+        var unfilteredEarly: [Float] = []
+        for frame in midRange {
+            let t = Double(frame - fadeStart) / Double(fadeEnd - fadeStart)
+            let outGain = Float(cos(t * Double.pi / 2))
+            let inGain = Float(sin(t * Double.pi / 2))
+            unfilteredMid.append(
+                tone(1_500, 0.25, frame: frame) * outGain
+                    + tone(1_500, 0.5, frame: frame - fadeStart) * inGain
+            )
+        }
+        for frame in earlyRange {
+            let t = Double(frame - fadeStart) / Double(fadeEnd - fadeStart)
+            let outGain = Float(cos(t * Double.pi / 2))
+            let inGain = Float(sin(t * Double.pi / 2))
+            unfilteredEarly.append(
+                tone(1_500, 0.25, frame: frame) * outGain
+                    + tone(1_500, 0.5, frame: frame - fadeStart) * inGain
+            )
+        }
+        let filteredMidRms = rms(rendered.left, range: midRange)
+        let unfilteredMidRms = unfilteredMid.map { Double($0 * $0) }
+            .reduce(0, +) / Double(unfilteredMid.count)
+        let filteredEarlyRms = rms(rendered.left, range: earlyRange)
+        let unfilteredEarlyRms = unfilteredEarly.map { Double($0 * $0) }
+            .reduce(0, +) / Double(unfilteredEarly.count)
+        XCTAssertGreaterThan(filteredMidRms, 0.01)
+        XCTAssertLessThan(
+            filteredMidRms,
+            sqrt(unfilteredMidRms) * 0.7,
+            "midpoint should be low-pass attenuated"
+        )
+        XCTAssertGreaterThan(
+            filteredEarlyRms,
+            sqrt(unfilteredEarlyRms) * 0.85,
+            "early sweep should remain near open cutoff"
+        )
+
+        let diagnostics = context.player.transitionDiagnostics
+        XCTAssertEqual(diagnostics?.filterSweepApplied, true)
+        XCTAssertEqual(diagnostics?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertEqual(diagnostics?.completed, true)
+        XCTAssertEqual(diagnostics?.restoredToUnity, true)
+        XCTAssertTrue(context.bus.mixer.decks[0].filterPoints.isEmpty)
+        XCTAssertTrue(context.bus.mixer.decks[1].filterPoints.isEmpty)
+    }
+
+    func testRealMixerBeatMatchWithFilterSweepPreservesRateRestoreAndBypass() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "beat-filter-a.flac",
+            amplitude: 0.25,
+            duration: 1.5,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "beat-filter-b.flac",
+            amplitude: 0.5,
+            duration: 1.25,
+            in: directory
+        )
+        let outgoing = makeAnalysis(
+            key: "a",
+            duration: 1.5,
+            beatTimes: [0.5, 1.0],
+            bpm: 126
+        )
+        let incoming = makeAnalysis(
+            key: "b",
+            duration: 1.25,
+            beatTimes: [0],
+            bpm: 120
+        )
+        let beatPlan = BeatMatchPlanner().plan(BeatMatchPlanningInput(
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming,
+            outgoingDuration: 1.5,
+            incomingDuration: 1.25,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(beatPlan.strategy, .beatMatchedCrossfade)
+        let filterPlan = FilterSweepPlanner().plan(FilterSweepPlanningInput(
+            beatMatchPlan: beatPlan,
+            outgoingAnalysis: outgoing,
+            incomingAnalysis: incoming
+        ))
+        XCTAssertEqual(filterPlan.strategy, .lowPassSweep)
+
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.play(makeEntry("a", url: urlA))
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        context.player.replaceUpcoming(
+            [makeEntry("b", url: urlB)],
+            beatMatchPlan: beatPlan,
+            filterSweepPlan: filterPlan
+        )
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+
+        let rendered = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 15_000,
+            chunk: 160
+        )
+        XCTAssertEqual(rendered.left[0], 0.25, accuracy: 1e-4)
+        XCTAssertEqual(rendered.left[3_999], 0.25, accuracy: 1e-4)
+        XCTAssertEqual(rendered.left[12_100], 0.5, accuracy: 0.01)
+        for frame in 0..<rendered.left.count {
+            XCTAssertTrue(rendered.left[frame].isFinite, "frame \(frame)")
+            XCTAssertEqual(
+                rendered.right[frame],
+                rendered.left[frame],
+                accuracy: 1e-6,
+                "frame \(frame)"
+            )
+        }
+        let diagnostics = context.player.transitionDiagnostics
+        XCTAssertEqual(diagnostics?.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(diagnostics?.startBusFrame, 4_000)
+        XCTAssertEqual(diagnostics?.endBusFrame, 12_000)
+        XCTAssertEqual(diagnostics?.rateRestoreBusFrame, 12_000)
+        XCTAssertEqual(diagnostics?.filterSweepApplied, true)
+        XCTAssertEqual(diagnostics?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertEqual(diagnostics?.completed, true)
+        XCTAssertEqual(diagnostics?.restoredToUnity, true)
+        XCTAssertTrue(context.bus.mixer.decks[0].filterPoints.isEmpty)
+        XCTAssertTrue(context.bus.mixer.decks[1].filterPoints.isEmpty)
     }
 
     func testRealMixerBeatMatchPlanAppliesIncomingRateAndRestore() async throws {

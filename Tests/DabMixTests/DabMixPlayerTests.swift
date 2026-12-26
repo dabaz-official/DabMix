@@ -20,6 +20,7 @@ private final class FakeDeck: DabMixDeck {
         didSet { playbackRateSteps = [] }
     }
     private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
+    private(set) var filterPoints: [DeckFilterPoint] = []
 
     private(set) var preparedEntries: [AudioEntry] = []
     private(set) var playedEntries: [AudioEntry] = []
@@ -41,6 +42,7 @@ private final class FakeDeck: DabMixDeck {
         currentTime = 0
         duration = 0
         gainEnvelope = nil
+        filterPoints = []
         state = .loading(entryID: entry.id)
         emit(.currentEntryChanged(entryID: entry.id))
         emit(.stateChanged(state))
@@ -53,6 +55,7 @@ private final class FakeDeck: DabMixDeck {
         renderedFrame = Int64((currentTime * sampleRate).rounded())
         duration = 0
         gainEnvelope = nil
+        filterPoints = []
         state = .loading(entryID: entry.id)
         emit(.currentEntryChanged(entryID: entry.id))
         emit(.stateChanged(state))
@@ -91,6 +94,32 @@ private final class FakeDeck: DabMixDeck {
         }
     }
 
+    func setFilterPoints(_ points: [DeckFilterPoint]) {
+        guard !points.isEmpty else {
+            filterPoints = []
+            return
+        }
+        let ordered = points.enumerated().sorted { lhs, rhs in
+            if lhs.element.busFrame != rhs.element.busFrame {
+                return lhs.element.busFrame < rhs.element.busFrame
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        var normalized: [DeckFilterPoint] = []
+        for point in ordered {
+            if let last = normalized.last, last.busFrame == point.busFrame {
+                normalized[normalized.count - 1] = point
+            } else {
+                normalized.append(point)
+            }
+        }
+        filterPoints = normalized
+    }
+
+    func clearFilterPoints() {
+        filterPoints = []
+    }
+
     func resume() {
         resumeCount += 1
         guard case .paused(let entryID) = state else { return }
@@ -114,6 +143,7 @@ private final class FakeDeck: DabMixDeck {
         renderedFrame = 0
         duration = 0
         gainEnvelope = nil
+        filterPoints = []
         emit(.stateChanged(state))
         if hadEntry {
             emit(.currentEntryChanged(entryID: nil))
@@ -129,6 +159,7 @@ private final class FakeDeck: DabMixDeck {
         renderedFrame = 0
         duration = 0
         gainEnvelope = nil
+        filterPoints = []
         emit(.stateChanged(state))
         if hadEntry {
             emit(.currentEntryChanged(entryID: nil))
@@ -137,6 +168,7 @@ private final class FakeDeck: DabMixDeck {
 
     func seek(to time: TimeInterval) {
         seekTimes.append(time)
+        filterPoints = []
         currentTime = time
         renderedFrame = Int64((time * sampleRate).rounded())
         emit(.progress(DeckProgress(
@@ -164,6 +196,7 @@ private final class FakeDeck: DabMixDeck {
         guard let entry = currentEntry else { return }
         renderedFrame = Int64((duration * sampleRate).rounded())
         currentTime = duration
+        filterPoints = []
         emit(.progress(DeckProgress(
             currentTime: duration,
             duration: duration,
@@ -177,6 +210,7 @@ private final class FakeDeck: DabMixDeck {
 
     func fail(_ error: PlayerError) {
         let entryID = currentEntry?.id
+        filterPoints = []
         state = .failed(entryID: entryID, error: error)
         emit(.stateChanged(state))
         emit(.failed(entryID: entryID, error: error))
@@ -348,6 +382,25 @@ final class DabMixPlayerTests: XCTestCase {
             outgoingDuration: outgoingDuration,
             configuredCrossfadeSeconds: configuredSeconds
         ))
+    }
+
+    private func makeFilterSweepPlan(
+        startTime: TimeInterval,
+        duration: TimeInterval,
+        minimumCutoffHz: Double = 300,
+        outgoingVersion: String = TrackAnalysisAlgorithm.version,
+        incomingVersion: String = TrackAnalysisAlgorithm.version
+    ) -> FilterSweepPlan {
+        FilterSweepPlan(
+            strategy: .lowPassSweep,
+            startTime: startTime,
+            duration: duration,
+            minimumCutoffHz: minimumCutoffHz,
+            confidence: 1,
+            fallbackReason: nil,
+            outgoingAlgorithmVersion: outgoingVersion,
+            incomingAlgorithmVersion: incomingVersion
+        )
     }
 
     private func startCrossfade(
@@ -737,6 +790,225 @@ final class DabMixPlayerTests: XCTestCase {
         XCTAssertEqual(context.player.transition?.startBusFrame, 23_500)
         XCTAssertEqual(context.player.transition?.fadeFrames, 4_000)
         XCTAssertEqual(context.player.transition?.fadeDuration, 4)
+    }
+
+    // MARK: - Filter sweep application
+
+    func testFilterSweepPlanSchedulesPerDeckLowPassPointsForBeatMatch() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let beatPlan = makeBeatMatchPlan(
+            outgoingDuration: 30,
+            incomingDuration: 20,
+            outgoingBPM: 120,
+            incomingBPM: 120 / 1.05
+        )
+        let filterPlan = makeFilterSweepPlan(startTime: 24, duration: 6)
+        context.player.replaceUpcoming(
+            [makeEntry("b")],
+            beatMatchPlan: beatPlan,
+            filterSweepPlan: filterPlan
+        )
+        deckB.completeReady(duration: 20)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertEqual(deckA.filterPoints, [
+            DeckFilterPoint(busFrame: 24_000, cutoffHz: 450),
+            DeckFilterPoint(busFrame: 30_000, cutoffHz: 300)
+        ])
+        XCTAssertEqual(deckB.filterPoints, [
+            DeckFilterPoint(busFrame: 24_000, cutoffHz: 300),
+            DeckFilterPoint(busFrame: 29_999, cutoffHz: 450),
+            DeckFilterPoint(busFrame: 30_000, isBypassed: true, cutoffHz: 450)
+        ])
+        let active = context.player.transitionDiagnostics
+        XCTAssertEqual(active?.filterSweepApplied, true)
+        XCTAssertEqual(active?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertEqual(active?.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertNil(context.player.stagedFilterSweepPlan)
+
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        context.player.tick()
+        XCTAssertTrue(deckA.filterPoints.isEmpty)
+        XCTAssertTrue(deckB.filterPoints.isEmpty)
+        let ended = context.player.transitionDiagnostics
+        XCTAssertEqual(ended?.filterSweepApplied, true)
+        XCTAssertEqual(ended?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertEqual(ended?.completed, true)
+        XCTAssertEqual(ended?.restoredToUnity, true)
+    }
+
+    func testFilterSweepPlanWorksWithAcceptedAutoMixAndClearsOnCancel() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let autoPlan = makeAutoMixPlan(outgoingDuration: 30, beatTimes: [24])
+        XCTAssertEqual(autoPlan.strategy, .beatAlignedCrossfade)
+        let filterPlan = makeFilterSweepPlan(startTime: 24, duration: 6)
+        context.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: autoPlan,
+            filterSweepPlan: filterPlan
+        )
+        deckB.completeReady(duration: 20)
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertEqual(deckA.filterPoints.count, 2)
+        XCTAssertEqual(deckB.filterPoints.count, 3)
+        XCTAssertEqual(context.player.transitionDiagnostics?.filterSweepApplied, true)
+        XCTAssertEqual(context.player.transitionDiagnostics?.filterSweepMinimumCutoffHz, 300)
+        XCTAssertNil(context.player.transitionDiagnostics?.incomingPlaybackRate)
+
+        context.player.seek(to: 5)
+        XCTAssertTrue(deckA.filterPoints.isEmpty)
+        XCTAssertTrue(deckB.filterPoints.isEmpty)
+        let cancelled = context.player.transitionDiagnostics
+        XCTAssertEqual(cancelled?.isActive, false)
+        XCTAssertEqual(cancelled?.completed, false)
+        XCTAssertEqual(cancelled?.restoredToUnity, true)
+        XCTAssertEqual(cancelled?.filterSweepApplied, true)
+        XCTAssertEqual(cancelled?.filterSweepMinimumCutoffHz, 300)
+    }
+
+    func testFilterSweepFallsBackWithoutFilteringOnUnsupportedTransitions() {
+        func runAtBoundary(
+            _ configure: @MainActor (DabMixPlayer) -> Void
+        ) -> (player: DabMixPlayer, deckA: FakeDeck, deckB: FakeDeck) {
+            let context = makePlayer()
+            let deckA = context.bus.decks[0]
+            let deckB = context.bus.decks[1]
+            startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+            configure(context.player)
+            deckB.completeReady(duration: 20)
+            context.bus.renderedFrames = 23_850
+            deckA.advance(to: 23_850)
+            context.player.tick()
+            return (context.player, deckA, deckB)
+        }
+
+        let filterPlan = makeFilterSweepPlan(startTime: 24, duration: 6)
+        let autoPlan = makeAutoMixPlan(outgoingDuration: 30, beatTimes: [24])
+        XCTAssertEqual(autoPlan.strategy, .beatAlignedCrossfade)
+
+        let configuredPlan = AutoMixPlanner().plan(AutoMixPlanningInput(
+            outgoingAnalysis: makeAnalysis(beatTimes: []),
+            incomingAnalysis: makeAnalysis(beatTimes: [1, 2]),
+            outgoingDuration: 30,
+            configuredCrossfadeSeconds: 6
+        ))
+        XCTAssertEqual(configuredPlan.strategy, .configuredCrossfade)
+
+        let scenarios: [(String, @MainActor (DabMixPlayer) -> Void)] = [
+            ("configured fallback", { player in
+                player.replaceUpcoming(
+                    [self.makeEntry("b")],
+                    autoMixPlan: configuredPlan,
+                    filterSweepPlan: filterPlan
+                )
+            }),
+            ("mismatched duration", { player in
+                player.replaceUpcoming(
+                    [self.makeEntry("b")],
+                    autoMixPlan: autoPlan,
+                    filterSweepPlan: self.makeFilterSweepPlan(
+                        startTime: 24,
+                        duration: 5
+                    )
+                )
+            }),
+            ("cutoff at/above open", { player in
+                player.replaceUpcoming(
+                    [self.makeEntry("b")],
+                    autoMixPlan: autoPlan,
+                    filterSweepPlan: self.makeFilterSweepPlan(
+                        startTime: 24,
+                        duration: 6,
+                        minimumCutoffHz: 500
+                    )
+                )
+            }),
+            ("stale provenance", { player in
+                player.replaceUpcoming(
+                    [self.makeEntry("b")],
+                    autoMixPlan: autoPlan,
+                    filterSweepPlan: self.makeFilterSweepPlan(
+                        startTime: 24,
+                        duration: 6,
+                        outgoingVersion: "1"
+                    )
+                )
+            })
+        ]
+
+        for (name, configure) in scenarios {
+            let result = runAtBoundary(configure)
+            XCTAssertNotNil(result.player.transition, name)
+            XCTAssertTrue(result.deckA.filterPoints.isEmpty, name)
+            XCTAssertTrue(result.deckB.filterPoints.isEmpty, name)
+            XCTAssertEqual(result.player.transitionDiagnostics?.filterSweepApplied, false, name)
+            XCTAssertNil(result.player.transitionDiagnostics?.filterSweepMinimumCutoffHz, name)
+            XCTAssertNil(result.player.stagedFilterSweepPlan, name)
+            if name == "configured fallback" {
+                XCTAssertNil(result.player.transitionDiagnostics?.incomingPlaybackRate)
+            }
+        }
+
+        // A shorter incoming entry clamps the fade away from the filter plan.
+        let clampedContext = makePlayer()
+        let clampedA = clampedContext.bus.decks[0]
+        let clampedB = clampedContext.bus.decks[1]
+        startPlaying(
+            makeEntry("a"),
+            on: clampedA,
+            player: clampedContext.player,
+            duration: 30
+        )
+        clampedContext.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: autoPlan,
+            filterSweepPlan: filterPlan
+        )
+        clampedB.completeReady(duration: 5.5)
+        clampedContext.bus.renderedFrames = 23_850
+        clampedA.advance(to: 23_850)
+        clampedContext.player.tick()
+        XCTAssertNotNil(clampedContext.player.transition)
+        XCTAssertEqual(clampedContext.player.transition?.startBusFrame, 24_000)
+        XCTAssertEqual(clampedContext.player.transition?.fadeFrames, 5_500)
+        XCTAssertTrue(clampedA.filterPoints.isEmpty)
+        XCTAssertTrue(clampedB.filterPoints.isEmpty)
+        XCTAssertEqual(
+            clampedContext.player.transitionDiagnostics?.filterSweepApplied,
+            false
+        )
+
+        // A late transition after the planned start relies on configured fallback.
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        context.player.replaceUpcoming(
+            [makeEntry("b")],
+            autoMixPlan: autoPlan,
+            filterSweepPlan: filterPlan
+        )
+        deckB.completeReady(duration: 20)
+        context.bus.renderedFrames = 24_200
+        deckA.advance(to: 24_200)
+        context.player.tick()
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertEqual(context.player.transition?.startBusFrame, 24_200)
+        XCTAssertTrue(deckA.filterPoints.isEmpty)
+        XCTAssertTrue(deckB.filterPoints.isEmpty)
+        XCTAssertEqual(context.player.transitionDiagnostics?.filterSweepApplied, false)
     }
 
     // MARK: - Beat-match plan application

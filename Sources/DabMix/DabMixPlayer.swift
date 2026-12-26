@@ -72,6 +72,13 @@ public struct DabMixTransitionDiagnostics: Sendable, Equatable {
     /// the incoming deck's scalar playback rate to `1.0` (clearing scheduled
     /// rate steps). `false` while active.
     public let restoredToUnity: Bool
+    /// Whether a low-pass filter sweep was scheduled for this transition.
+    /// `false` for configured/AutoMix fallback, gapless/fresh paths, or
+    /// invalid/mismatched filter plans.
+    public let filterSweepApplied: Bool
+    /// Minimum low-pass cutoff in Hz applied by the filter sweep, or `nil`
+    /// when no filter sweep was applied.
+    public let filterSweepMinimumCutoffHz: Double?
 }
 
 /// Receives ``DabMixPlayerEvent`` values in order on the main actor.
@@ -155,6 +162,8 @@ public final class DabMixPlayer {
     var stagedAutoMixPlan: AutoMixPlan?
     /// Optional host-supplied beat-match plan for the staged upcoming entry.
     var stagedBeatMatchPlan: BeatMatchPlan?
+    /// Optional host-supplied low-pass filter-sweep plan for the staged entry.
+    var stagedFilterSweepPlan: FilterSweepPlan?
     /// The preloaded entry and the deck holding it ready.
     var preload: PreloadState?
     /// The active crossfade, if any. During a transition `activeDeckIndex` is
@@ -191,6 +200,7 @@ public final class DabMixPlayer {
         let endBusFrame: Int64
         let fadeDuration: TimeInterval
         let incomingPlaybackRate: Double?
+        let filterSweepMinimumCutoffHz: Double?
     }
 
     /// Creates a player using one shared `DabMixer` with two public decks.
@@ -263,7 +273,33 @@ public final class DabMixPlayer {
         _ entries: [AudioEntry],
         autoMixPlan: AutoMixPlan? = nil
     ) {
-        stageUpcoming(entries, autoMixPlan: autoMixPlan, beatMatchPlan: nil)
+        stageUpcoming(
+            entries,
+            autoMixPlan: autoMixPlan,
+            beatMatchPlan: nil,
+            filterSweepPlan: nil
+        )
+    }
+
+    /// Replaces the staged upcoming entry with an AutoMix plan and a low-pass
+    /// filter-sweep plan.
+    ///
+    /// The filter plan is applied only when an accepted beat-aligned AutoMix
+    /// schedule starts and the filter plan's timing, versions, and cutoff
+    /// validate against the actual transition; otherwise the transition runs
+    /// unchanged without filtering. Empty entries clear the staged entry,
+    /// preload, and all plans.
+    public func replaceUpcoming(
+        _ entries: [AudioEntry],
+        autoMixPlan: AutoMixPlan?,
+        filterSweepPlan: FilterSweepPlan
+    ) {
+        stageUpcoming(
+            entries,
+            autoMixPlan: autoMixPlan,
+            beatMatchPlan: nil,
+            filterSweepPlan: filterSweepPlan
+        )
     }
 
     /// Replaces the staged upcoming entry with an optional beat-match plan.
@@ -281,14 +317,37 @@ public final class DabMixPlayer {
         stageUpcoming(
             entries,
             autoMixPlan: beatMatchPlan.fallbackPlan,
-            beatMatchPlan: beatMatchPlan
+            beatMatchPlan: beatMatchPlan,
+            filterSweepPlan: nil
+        )
+    }
+
+    /// Replaces the staged upcoming entry with a beat-match plan and a
+    /// low-pass filter-sweep plan.
+    ///
+    /// The filter plan is applied only when an accepted beat-matched or
+    /// beat-aligned fallback schedule starts and the filter plan's timing,
+    /// versions, and cutoff validate against the actual transition; otherwise
+    /// the layered transition/fallback runs unchanged without filtering.
+    /// Empty entries clear the staged entry, preload, and all plans.
+    public func replaceUpcoming(
+        _ entries: [AudioEntry],
+        beatMatchPlan: BeatMatchPlan,
+        filterSweepPlan: FilterSweepPlan
+    ) {
+        stageUpcoming(
+            entries,
+            autoMixPlan: beatMatchPlan.fallbackPlan,
+            beatMatchPlan: beatMatchPlan,
+            filterSweepPlan: filterSweepPlan
         )
     }
 
     private func stageUpcoming(
         _ entries: [AudioEntry],
         autoMixPlan: AutoMixPlan?,
-        beatMatchPlan: BeatMatchPlan?
+        beatMatchPlan: BeatMatchPlan?,
+        filterSweepPlan: FilterSweepPlan?
     ) {
         let next = entries.first
         if preload?.entry.id != next?.id {
@@ -297,6 +356,7 @@ public final class DabMixPlayer {
         pendingUpcoming = next
         stagedAutoMixPlan = next == nil ? nil : autoMixPlan
         stagedBeatMatchPlan = next == nil ? nil : beatMatchPlan
+        stagedFilterSweepPlan = next == nil ? nil : filterSweepPlan
         if next == nil {
             clearPreload()
         }
@@ -358,7 +418,8 @@ public final class DabMixPlayer {
         if preload?.scheduledStartBusFrame != nil {
             clearPreload()
         }
-        decks[activeIndex].seek(to: time)
+        deck.clearFilterPoints()
+        deck.seek(to: time)
     }
 
     /// The active deck's audio-clock timeline, or `nil` when no deck is active.
@@ -416,6 +477,7 @@ public final class DabMixPlayer {
             pendingUpcoming = nil
             stagedAutoMixPlan = nil
             stagedBeatMatchPlan = nil
+            stagedFilterSweepPlan = nil
         }
         currentEntry = nil
         currentTime = 0
@@ -424,6 +486,7 @@ public final class DabMixPlayer {
         isSeekable = false
         for deck in decks {
             deck.unload()
+            deck.clearFilterPoints()
             deck.setGainEnvelope(nil)
             deck.gain = 1
             deck.playbackRate = 1

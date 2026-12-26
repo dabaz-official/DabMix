@@ -7,6 +7,11 @@ private struct ResolvedTransitionSchedule {
     let incomingPlaybackRate: Double?
 }
 
+private struct AppliedFilterSweep {
+    let minimumCutoffHz: Double
+    let openCutoffHz: Double
+}
+
 extension DabMixPlayer: DabMixDeckDelegate {
     func deck(_ deck: any DabMixDeck, didEmit event: DeckEvent) {
         guard let index = deckIndex(of: deck) else { return }
@@ -111,6 +116,7 @@ extension DabMixPlayer {
         stopTickLoop()
         stagedAutoMixPlan = nil
         stagedBeatMatchPlan = nil
+        stagedFilterSweepPlan = nil
         activeDeckIndex = nil
         decks[index].stop()
         currentEntry = nil
@@ -145,10 +151,12 @@ extension DabMixPlayer {
         pendingUpcoming = nil
         stagedAutoMixPlan = nil
         stagedBeatMatchPlan = nil
+        stagedFilterSweepPlan = nil
         activeDeckIndex = newIndex
         deferPreloadUntilTick = true
         newDeck.gain = 1
         newDeck.playbackRate = 1
+        newDeck.clearFilterPoints()
         if !alreadyScheduled {
             newDeck.setGainEnvelope(nil)
         }
@@ -176,6 +184,7 @@ extension DabMixPlayer {
         if let preload {
             self.preload = nil
             decks[preload.deckIndex].unload()
+            decks[preload.deckIndex].clearFilterPoints()
             decks[preload.deckIndex].setGainEnvelope(nil)
             decks[preload.deckIndex].gain = 1
         }
@@ -183,12 +192,14 @@ extension DabMixPlayer {
         pendingUpcoming = nil
         stagedAutoMixPlan = nil
         stagedBeatMatchPlan = nil
+        stagedFilterSweepPlan = nil
         activeDeckIndex = freeIndex
         deferPreloadUntilTick = true
         let deck = decks[freeIndex]
         deck.gain = 1
         deck.setGainEnvelope(nil)
         deck.playbackRate = 1
+        deck.clearFilterPoints()
         deck.play(entry, from: 0)
         deferPreloadUntilTick = false
     }
@@ -279,6 +290,7 @@ extension DabMixPlayer {
         deck.gain = 1
         deck.setGainEnvelope(nil)
         deck.playbackRate = 1
+        deck.clearFilterPoints()
         deck.prepare(entry)
     }
 
@@ -293,6 +305,7 @@ extension DabMixPlayer {
         }
         let deck = decks[index]
         deck.unload()
+        deck.clearFilterPoints()
         deck.setGainEnvelope(nil)
         deck.gain = 1
         deck.playbackRate = 1
@@ -360,6 +373,7 @@ extension DabMixPlayer {
         let startBusFrame = bus.renderedFrames + remainingFrames
         incoming.gain = 1
         incoming.playbackRate = 1
+        incoming.clearFilterPoints()
         incoming.setGainEnvelope(DeckGainEnvelope(points: [
             DeckGainPoint(frame: 0, gain: 1)
         ]))
@@ -500,6 +514,7 @@ extension DabMixPlayer {
         let desiredStart: Int64
         let requestedFrames: Int64
         var incomingPlaybackRate: Double?
+        var isSmartSchedule = false
         if let beatSchedule = applicableBeatMatchSchedule(
             activeDurationFrames: durationFrames,
             sampleRate: sampleRate,
@@ -509,6 +524,7 @@ extension DabMixPlayer {
             desiredStart = beatSchedule.startFrame
             requestedFrames = beatSchedule.fadeFrames
             incomingPlaybackRate = beatSchedule.incomingPlaybackRate
+            isSmartSchedule = true
         } else if let planSchedule = applicableAutoMixSchedule(
             activeDurationFrames: durationFrames,
             sampleRate: sampleRate,
@@ -516,6 +532,7 @@ extension DabMixPlayer {
         ) {
             desiredStart = planSchedule.startFrame
             requestedFrames = planSchedule.fadeFrames
+            isSmartSchedule = true
         } else {
             guard activeDuration > requestedSeconds else { return }
             requestedFrames = Int64((requestedSeconds * sampleRate).rounded())
@@ -545,7 +562,46 @@ extension DabMixPlayer {
             outStartFrame: outStart,
             startBusFrame: startBusFrame,
             fadeFrames: fadeFrames,
-            incomingPlaybackRate: incomingPlaybackRate
+            incomingPlaybackRate: incomingPlaybackRate,
+            isSmartSchedule: isSmartSchedule
+        )
+    }
+
+    private func applicableFilterSweep(
+        outStartFrame: Int64,
+        fadeFrames: Int64,
+        sampleRate: Double,
+        isSmartSchedule: Bool
+    ) -> AppliedFilterSweep? {
+        guard isSmartSchedule,
+              let plan = stagedFilterSweepPlan,
+              plan.strategy == .lowPassSweep,
+              plan.fallbackReason == nil,
+              plan.outgoingAlgorithmVersion == TrackAnalysisAlgorithm.version,
+              plan.incomingAlgorithmVersion == TrackAnalysisAlgorithm.version,
+              let startTime = plan.startTime,
+              let duration = plan.duration,
+              let minimumCutoff = plan.minimumCutoffHz,
+              startTime.isFinite,
+              duration.isFinite,
+              minimumCutoff.isFinite,
+              startTime >= 0,
+              duration >= 1,
+              duration <= 12,
+              minimumCutoff >= 20 else {
+            return nil
+        }
+        let openCutoff = min(20_000.0, sampleRate * 0.45)
+        guard minimumCutoff < openCutoff else { return nil }
+        let expectedStart = Int64((startTime * sampleRate).rounded())
+        let expectedFade = Int64((duration * sampleRate).rounded())
+        guard abs(expectedStart - outStartFrame) <= 1,
+              abs(expectedFade - fadeFrames) <= 1 else {
+            return nil
+        }
+        return AppliedFilterSweep(
+            minimumCutoffHz: minimumCutoff,
+            openCutoffHz: openCutoff
         )
     }
 
@@ -555,7 +611,8 @@ extension DabMixPlayer {
         outStartFrame: Int64,
         startBusFrame: Int64,
         fadeFrames: Int64,
-        incomingPlaybackRate: Double?
+        incomingPlaybackRate: Double?,
+        isSmartSchedule: Bool
     ) {
         let toIndex = preload.deckIndex
         guard decks.indices.contains(fromIndex),
@@ -596,10 +653,46 @@ extension DabMixPlayer {
         fromDeck.setGainEnvelope(outgoingEnvelope)
         toDeck.setGainEnvelope(incomingEnvelope)
 
+        let appliedFilter = applicableFilterSweep(
+            outStartFrame: outStartFrame,
+            fadeFrames: fadeFrames,
+            sampleRate: sampleRate,
+            isSmartSchedule: isSmartSchedule
+        )
+        if let appliedFilter {
+            let openCutoff = Float(appliedFilter.openCutoffHz)
+            let minimumCutoff = Float(appliedFilter.minimumCutoffHz)
+            fromDeck.setFilterPoints([
+                DeckFilterPoint(busFrame: startBusFrame, cutoffHz: openCutoff),
+                DeckFilterPoint(busFrame: endBusFrame, cutoffHz: minimumCutoff)
+            ])
+            var incomingPoints = [
+                DeckFilterPoint(busFrame: startBusFrame, cutoffHz: minimumCutoff)
+            ]
+            let openFrame = endBusFrame - 1
+            if openFrame > startBusFrame {
+                incomingPoints.append(
+                    DeckFilterPoint(busFrame: openFrame, cutoffHz: openCutoff)
+                )
+            }
+            incomingPoints.append(
+                DeckFilterPoint(
+                    busFrame: endBusFrame,
+                    isBypassed: true,
+                    cutoffHz: openCutoff
+                )
+            )
+            toDeck.setFilterPoints(incomingPoints)
+        } else {
+            fromDeck.clearFilterPoints()
+            toDeck.clearFilterPoints()
+        }
+
         self.preload = nil
         pendingUpcoming = nil
         stagedAutoMixPlan = nil
         stagedBeatMatchPlan = nil
+        stagedFilterSweepPlan = nil
         activeDeckIndex = toIndex
         transition = ActiveTransition(
             fromEntryID: fromEntry.id,
@@ -610,7 +703,8 @@ extension DabMixPlayer {
             fadeFrames: fadeFrames,
             endBusFrame: endBusFrame,
             fadeDuration: fadeDuration,
-            incomingPlaybackRate: incomingPlaybackRate
+            incomingPlaybackRate: incomingPlaybackRate,
+            filterSweepMinimumCutoffHz: appliedFilter?.minimumCutoffHz
         )
         currentEntry = toEntry
         announcedEntryID = toEntry.id
@@ -627,7 +721,9 @@ extension DabMixPlayer {
             rateRestoreBusFrame: incomingPlaybackRate == nil ? nil : endBusFrame,
             isActive: true,
             completed: nil,
-            restoredToUnity: false
+            restoredToUnity: false,
+            filterSweepApplied: appliedFilter != nil,
+            filterSweepMinimumCutoffHz: appliedFilter?.minimumCutoffHz
         )
 
         emit(.transitionBegan(
@@ -648,6 +744,7 @@ extension DabMixPlayer {
             active.setGainEnvelope(nil)
             active.gain = 1
             active.playbackRate = 1
+            active.clearFilterPoints()
         }
         if outgoingIndex != activeDeckIndex {
             let outgoing = decks[outgoingIndex]
@@ -655,6 +752,7 @@ extension DabMixPlayer {
             outgoing.setGainEnvelope(nil)
             outgoing.gain = 1
             outgoing.playbackRate = 1
+            outgoing.clearFilterPoints()
         }
         transitionDiagnostics = DabMixTransitionDiagnostics(
             fromEntryID: transition.fromEntryID,
@@ -667,7 +765,9 @@ extension DabMixPlayer {
                 : transition.endBusFrame,
             isActive: false,
             completed: completed,
-            restoredToUnity: true
+            restoredToUnity: true,
+            filterSweepApplied: transition.filterSweepMinimumCutoffHz != nil,
+            filterSweepMinimumCutoffHz: transition.filterSweepMinimumCutoffHz
         )
         emit(.transitionEnded(
             fromEntryID: transition.fromEntryID,

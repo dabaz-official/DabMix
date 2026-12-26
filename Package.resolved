@@ -1,12 +1,12 @@
 {
-  "originHash" : "fced0474c640746b2f53c96f3cb9cb26e13e16e2e4c2b086f131795b3e5bfbec",
+  "originHash" : "75ef9e633c5d72d5af4983593c8020b7899626eecb8a95079e448b3dd7987664",
   "pins" : [
     {
       "identity" : "dabplayer",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/dabaz-official/DabPlayer.git",
       "state" : {
-        "revision" : "1d50e91f43b8c7703b4601cbd78bcd1ec2f4481a"
+        "revision" : "1e3dd742544ced35eab71a5f329acc5e67004371"
       }
     }
   ],

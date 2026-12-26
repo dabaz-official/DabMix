@@ -3,16 +3,14 @@
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
 > analysis), Milestone 3 (AutoMix planning and frame-scheduled player
 > integration), Milestone 4A (beat-matched crossfade with per-deck
-> pitch-preserving rate), optional PCM-reader analysis input, bounded-memory
-> streaming analysis, transition-rate diagnostics, and DabPlayer 1.6.0
-> full-entry prefetched reader reuse/source preflight adoption are implemented
-> against DabPlayer `1d50e91f43b8c7703b4601cbd78bcd1ec2f4481a`. The Milestone
-> 4B filter-sweep transition contract is drafted in §14 (proposed, not
-> implemented; requires an additive DabPlayer per-deck filter automation
-> capability). Other smart DSP and EQ/filter features beyond §14 remain future
-> work. The project contract in [`AGENTS.md`](../AGENTS.md) is authoritative;
-> this document describes the public behavior and limits of the current
-> implementation.
+> pitch-preserving rate), Milestone 4B (opt-in low-pass filter-sweep
+> crossfades), optional PCM-reader analysis input, bounded-memory streaming
+> analysis, transition-rate diagnostics, and DabPlayer 1.6.0 full-entry
+> prefetched reader reuse/source preflight adoption are implemented against
+> DabPlayer `1e3dd742544ced35eab71a5f329acc5e67004371`. Other smart DSP and
+> EQ/filter features beyond §14 remain future work. The project contract in
+> [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
+> public behavior and limits of the current implementation.
 
 ## 1. Scope and boundary
 
@@ -33,6 +31,8 @@ DabMix owns:
 - deterministic beat-matched equal-power crossfade planning (incoming
   pitch-preserving playback-rate ratio and beat-pair phase alignment) with
   layered fallback and frame-scheduled rate application as defined in §13
+- Milestone 4B deterministic low-pass filter-sweep planning and frame-scheduled
+  per-deck filter automation over accepted smart transitions as defined in §14
 
 DabMix does not own:
 
@@ -47,7 +47,7 @@ audio content or caller-supplied identifiers (see §7).
 
 ## 2. DabPlayer dependency and public API used
 
-DabPlayer pin: `1d50e91f43b8c7703b4601cbd78bcd1ec2f4481a` (recorded in
+DabPlayer pin: `1e3dd742544ced35eab71a5f329acc5e67004371` (recorded in
 `Package.swift`, `Package.resolved`, and `AGENTS.md`).
 
 DabMix uses the additive public multi-deck surface from DabPlayer:
@@ -59,6 +59,10 @@ DabMix uses the additive public multi-deck surface from DabPlayer:
   `DabDeck.playbackRateSteps`, `DabDeck.setPlaybackRate(_:atBusFrame:)`, and
   `DabDeck.clearPlaybackRateSchedule()` (per-deck pitch-preserving WSOLA
   rate, `0.25...4.0`, bus-frame scheduled; see §13.1 and ADR 0004)
+- `DeckFilterPoint`, `DabDeck.filterPoints`,
+  `DabDeck.setFilterPoints(_:)`, and `DabDeck.clearFilterPoints()` (per-deck
+  stereo low-pass filter automation on absolute bus frames; see §14.1 and
+  DabPlayer ADR 0007)
 - `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
   `DabMixerRenderingError`, and `DabMixer.renderOffline(frames:)` for
   deterministic offline manual-rendering tests
@@ -88,7 +92,7 @@ Events are delivered in order on the main actor.
 
 ```swift
 public enum DabMix {
-    public static let version = "0.7.0"
+    public static let version = "0.8.0"
 }
 
 public struct DabMixConfiguration: Sendable, Equatable {
@@ -157,6 +161,8 @@ public struct DabMixTransitionDiagnostics: Sendable, Equatable {
     public let isActive: Bool
     public let completed: Bool?                  // nil while active
     public let restoredToUnity: Bool             // deck reset on finish/cancel
+    public let filterSweepApplied: Bool          // low-pass sweep scheduled
+    public let filterSweepMinimumCutoffHz: Double?
 }
 
 @MainActor
@@ -191,6 +197,16 @@ public final class DabMixPlayer {
     public func replaceUpcoming(
         _ entries: [AudioEntry],
         beatMatchPlan: BeatMatchPlan
+    )
+    public func replaceUpcoming(
+        _ entries: [AudioEntry],
+        autoMixPlan: AutoMixPlan?,
+        filterSweepPlan: FilterSweepPlan
+    )
+    public func replaceUpcoming(
+        _ entries: [AudioEntry],
+        beatMatchPlan: BeatMatchPlan,
+        filterSweepPlan: FilterSweepPlan
     )
 
     public func pause()
@@ -245,8 +261,11 @@ a `1.0` restore step was scheduled, `isActive == true`, `completed == nil`, and
 `restoredToUnity == false`; after completion or cancellation it reports
 `isActive == false`, `completed == true/false`, and `restoredToUnity == true`
 once the player has reset the incoming deck's scalar rate to `1.0` and cleared
-rate steps. It reflects scheduled/applied public deck state and the player's
-own reset, not a hardware measurement of rendered audio. It is set before
+rate steps. `filterSweepApplied`/`filterSweepMinimumCutoffHz` report whether a
+Milestone 4B low-pass sweep was scheduled and its minimum cutoff (false/nil on
+fallback, gapless, or invalid filter plans); see §14. It reflects
+scheduled/applied public deck state and the player's own reset, not a hardware
+measurement of rendered audio. It is set before
 `transitionBegan`/`transitionEnded` are emitted, remains the most recent ended
 transition until the next transition starts, and is cleared by `play`/`stop`
 session resets. Hosts may read it from delegate callbacks or polling without
@@ -792,15 +811,11 @@ public struct AutoMixPlanner: Sendable {
 
 ## 10. Later milestones (not implemented)
 
-- **Milestone 4B filter-sweep crossfades:** §14 defines the proposed
-  deterministic low-pass filter-sweep contract layered over accepted
-  beat-matched or beat-aligned AutoMix transitions. It is not implemented: it
-  requires an additive DabPlayer per-deck filter automation capability (new
-  pin bump), ADR, planner/player types, and manual-rendering validation.
-  Filters are opt-in and fall back to the unmodified transition when absent,
-  stale, unsupported, or mismatched. Other smart DSP (arbitrary EQ/effect
-  chains, boosts, key shifting, gradual rate ramps, outgoing tempo changes,
-  incoming start-offset selection) remains deferred beyond 4B.
+- **Further smart DSP beyond Milestone 4B:** arbitrary EQ bands/shelves/boosts,
+  per-deck custom effect chains, key shifting, outgoing-deck tempo changes,
+  gradual rate ramps, incoming start-offset/beat-phase selection, and
+  per-frequency energy adaptation remain future work beyond §14's opt-in
+  low-pass filter sweep.
 - **Incoming start-offset or beat-phase planning beyond 4A:** current AutoMix
   plans start on outgoing beats; 4A beat matching aligns beat pairs through
   the incoming rate and computed start while incoming always starts at frame
@@ -823,18 +838,17 @@ public struct AutoMixPlanner: Sendable {
   per-deck rate application, and DabPlayer pin adoption moved it to `0.4.0`;
   optional PCM-reader analysis input and DabPlayer pin adoption moved it to
   `0.5.0`; bounded-memory streaming analysis (algorithm version `"2"`) and
-  additive transition-rate diagnostics move it to `0.6.0`; DabPlayer 1.6.0
+  additive transition-rate diagnostics moved it to `0.6.0`; DabPlayer 1.6.0
   full-entry prefetched reader/source-preflight adoption and additive
-  `probePCMEntry` move it to `0.7.0`. Milestone 4B filter-sweep implementation
-  is expected to be an additive minor (`0.8.0`) once the DabPlayer per-deck
-  filter automation capability pin and §14 contract are implemented; the
-  proposed contract draft itself does not change the version.
+  `probePCMEntry` moved it to `0.7.0`; Milestone 4B filter-sweep planning,
+  per-deck filter automation adoption (DabPlayer 1.7.0 pin), staging overloads,
+  and diagnostics fields move it to `0.8.0`.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 72 offline tests pass locally; 1 gated macOS
+- **Current test coverage:** 81 offline tests pass locally; 1 gated macOS
   hardware validation test is skipped by default and passes with
   `DABMIX_MAC_REALTIME_VALIDATION=1` (see
   [`macos-realtime-validation.md`](macos-realtime-validation.md)).
@@ -851,8 +865,16 @@ public struct AutoMixPlanner: Sendable {
     strategy staging, stale provenance fallback, and no rate application on
     fallback) with frame-level fake decks and bus, plus active/ended/cancelled
     `transitionDiagnostics` snapshots delivered from delegate callbacks and
-    cleared by session reset, plus `probePCMEntry` forwarding through
-    `DabMixBus` without changing idle playback state.
+    cleared by session reset, `probePCMEntry` forwarding through
+    `DabMixBus` without changing idle playback state, and Milestone 4B filter
+    staging/consumption/fallback (per-deck bus-frame filter points for
+    beat-matched and beat-aligned schedules, configured/mismatched/stale/
+    invalid/shortened no-filter paths, cancellation reset, and diagnostics).
+  - `FilterSweepTests` covers accepted beat-match, beat-aligned fallback, and
+    AutoMix-only plans, base-plan precedence, every fallback reason and
+    priority, cutoff/confidence clamping, timing bounds/read-head
+    filtering, energy confidence/content gates, provenance, confidence, and
+    determinism.
   - `ManualRenderingTests` drives `DabMixPlayer` through an AVAudioEngine
     offline manual-rendering bus (`DabMixBus` test implementation) and checks
     rendered PCM samples for equal-power crossfade per frame, exact overlap
@@ -873,7 +895,11 @@ public struct AutoMixPlanner: Sendable {
     analysis via `TrackAnalyzer` without changing playback state, plus
     `probePCMEntry` producer-metadata reuse, `DabPCMReaderError` propagation,
     and `.fullEntry` attached analysis of a prefetched entry larger than the
-    playback ring with spooled overflow and no duplicate resolver call.
+    playback ring with spooled overflow and no duplicate resolver call, plus
+    real `DabMixer` manual-rendering filter-sweep checks: pre-fade/post-fade
+    sample-exact bypass, high-frequency attenuation with open-to-minimum cutoff
+    sweep, diagnostics/deck-point cleanup, and filter + WSOLA beat-match rate
+    restore with finite stereo output.
   - `StreamingAnalysisTests` verifies arbitrary chunk boundaries produce the
     same analysis as full-array input and a 9-minute incremental stream stays
     within the bounded 256-frame key buffer while producing expected duration,
@@ -992,10 +1018,25 @@ public struct AutoMixPlanner: Sendable {
   exact, extreme ratios may show grain artifacts, and non-unit streaming needs
   sufficient FIFO/ring lookahead or normal buffering/underrun occurs. No key
   shift, outgoing tempo change, EQ/filter sweep, incoming intro skip, or
-  automatic analysis/planning is included. Beat-matched plans are layered over
-  AutoMix and configured crossfade fallback; per-deck filter sweeps require
-  the proposed Milestone 4B contract (§14) and an additive DabPlayer filter
-  automation capability before implementation.
+  automatic analysis/planning is included; Milestone 4B filter sweeps are the
+  separate opt-in §14 layer over accepted beat-matched/AutoMix transitions and
+  are never applied to configured fallback or gapless paths.
+- **Milestone 4B filter-sweep limits:** only a single fixed 2-pole
+  Butterworth-like low-pass filter per deck (`Q = 1/sqrt(2)`, unity DC gain,
+  no resonance/EQ bands/shelves/boosts) with one shared cutoff per deck and
+  independent stereo state is available. The outgoing sweep closes open to
+  `minimumCutoffHz`, the incoming sweep opens minimum to open and reaches
+  explicit bypass at the fade end; open cutoff is
+  `min(20_000, sampleRate * 0.45)` and the planned minimum must be below it.
+  DabPlayer uses a fixed 128-output-frame wet/dry smoothing window at
+  bypass/finite boundaries and recomputes biquad coefficients per output frame
+  during sweeps; filtering changes spectral balance/loudness during the fade
+  (no makeup gain) and is scheduled only on accepted smart transition
+  schedules. Filter plans are not content-key checked, remain host-paired, and
+  are not validated on physical hardware beyond the manual-rendering tests
+  (including real `DabMixer` offline output). No arbitrary effect chains, key
+  shift, outgoing tempo change, gradual rate ramp, incoming offset, or
+  energy-adaptive sweep shape is included.
 
 ## 13. Milestone 4A — Beat-matched transitions (implemented)
 
@@ -1006,8 +1047,8 @@ Milestone 4A is implemented in `0.4.0` against DabPlayer
 Milestone 4A covers a beat-matched equal-power crossfade during the overlap.
 EQ/filter sweeps, key shifting, outgoing-deck tempo changes, gradual rate
 ramps, and incoming start-offset skipping are explicitly out of scope for 4A.
-The proposed Milestone 4B filter-sweep contract is drafted in §14; other smart
-DSP remains future work.
+The opt-in Milestone 4B filter sweep is implemented as a separate §14 layer;
+other smart DSP remains future work.
 
 ### 13.1 DabPlayer capability adopted
 
@@ -1245,9 +1286,9 @@ public struct BeatMatchPlanner: Sendable {
 ### 13.5 Known limits and deferred work beyond 4A
 
 - Outgoing deck is always native rate `1.0`; no outgoing tempo change, key
-  shift, EQ/filter sweep, energy shaping, incoming start-offset skip, or
-  gradual rate ramp is implemented. Rate restore at transition end is
-  frame-accurate but abrupt by design in 4A.
+  shift, energy shaping, incoming start-offset skip, or gradual rate ramp is
+  implemented in 4A. Rate restore at transition end is frame-accurate but
+  abrupt by design in 4A.
 - DabPlayer WSOLA limitations apply: 256-output-frame grain-switch window
   (~5.8 ms at 44.1 kHz) for already-engaged rate changes while timeline/clock/
   end integration stays exact; expected artifacts at extreme rates; non-unit
@@ -1257,19 +1298,18 @@ public struct BeatMatchPlanner: Sendable {
   outgoing/incoming entries, and keep planner configured seconds aligned with
   the player configuration; the player validates versions, rate bounds, and
   frame timing but not content-key identity.
-- EQ/filter sweeps, per-deck effect chains, key shift, outgoing-deck tempo
-  changes, gradual rate ramps after transition end, and incoming start-offset
-  selection are not implemented in 4A. §14 drafts the proposed Milestone 4B
-  low-pass filter-sweep contract (still requiring an additive DabPlayer
-  per-deck filter automation seam); arbitrary EQ/effect chains, boosts, key
-  shift, gradual rate ramps, outgoing tempo changes, and incoming start-offset
-  selection remain deferred beyond 4B.
+- Per-deck low-pass filter sweeps were not part of 4A; they are implemented as
+  the separate opt-in Milestone 4B layer in §14. Arbitrary EQ/effect chains,
+  boosts, key shift, gradual rate ramps, outgoing tempo changes, and incoming
+  start-offset selection remain deferred beyond 4B.
 
-## 14. Milestone 4B — Filter-sweep crossfades contract (proposed, not implemented)
+## 14. Milestone 4B — Filter-sweep crossfades (implemented)
 
-This section defines the proposed Milestone 4B contract. The types and methods
-below are proposed public API and are **not compiled yet**; no per-deck filter
-automation, planning, or player filtering is implemented in `0.7.0`.
+Milestone 4B is implemented in `0.8.0` against DabPlayer
+`1e3dd742544ced35eab71a5f329acc5e67004371` (v1.7.0); see
+[`docs/adr/0008-filter-sweep-crossfades.md`](adr/0008-filter-sweep-crossfades.md)
+and DabPlayer's ADR 0007. This section describes the implemented public
+behavior and limits.
 
 Milestone 4B adds one opt-in smart DSP layer: deterministic low-pass filter
 sweeps over the outgoing and incoming decks during an accepted beat-matched or
@@ -1277,70 +1317,57 @@ beat-aligned AutoMix transition. It does not add arbitrary EQ bands, boosts,
 key shifting, outgoing-deck tempo changes, gradual rate ramps, incoming
 start-offset selection, or custom effect chains; those remain future work.
 
-### 14.1 DabPlayer capability prerequisite
+### 14.1 DabPlayer capability adopted
 
-Milestone 4B requires an additive public per-deck filter automation capability
-on the shared `DabMixer`/`DabDeck` surface (DabPlayer's own ADR/pin bump).
-DabMix must not edit DabPlayer or depend on its internals or on the
-single-deck `AVAudioUnitEQ` path.
-
-Required mechanism (final spelling belongs to DabPlayer):
-
-- Independent stereo low-pass filtering per deck inside the shared mix graph,
-  defaulting to exact bypass. A deck with no filter schedule engaged must
-  preserve existing sample behavior (including the direct rate-`1.0` path).
-- Immutable bus-frame filter automation published to a deck before
-  `start(atBusFrame:)` or during playback; the render callback evaluates
-  cutoff/bypass per output frame from the schedule without main-actor timer
-  sweeps.
-- At least explicit bypass points plus finite cutoff points, with
-  monotonic/exponential interpolation in cutoff between finite points and
-  defined behavior before the first point/after the last. Cutoff is clamped to
-  `(0, sampleRate)`, non-finite input maps to bypass or a documented safe
-  value, and filter coefficients/state remain stable and click-free across
-  engage/sweep/bypass transitions.
-- Fixed documented low-pass character (no positive gain/resonance boost
-  required; for example a Butterworth-like 2-pole low-pass). Filtering is
-  applied per deck/channel after playback-rate/WSOLA processing and before
-  that deck's gain envelope and shared-bus sum; master volume stays after the
-  mix.
-- No locks, allocations, Swift concurrency hops, Objective-C messaging, or
-  per-frame main-actor work in the render callback. Fixed per-deck/channel
-  state lives with deck/mixer control storage; bypassed paths add no state
-  processing.
-- Lifecycle: filter state resets on prepare/start/play/seek/stop/unload/
-  failure/natural end/release/slot reuse; schedules are retained across
-  pause/resume and cleared by explicit clear, prepare/seek/stop/unload/
-  failure/natural end/release; scheduling a new schedule replaces the old one;
-  duplicate/past frames follow documented deterministic rules. Pause/resume
-  and non-unit playback rate must not corrupt filter state or timeline/clock/
-  natural-end behavior.
-- Failure isolation: one deck's filter state/automation never affects the
-  other deck, playback events, clocks, ring consumption, or engine state.
-- Manual-rendering validation must cover bypass/legacy exactness, per-deck and
-  stereo independence, finite-cutoff sweep response, exact bus-frame schedule
-  boundaries/bypass transitions (no gap/click beyond tolerance), interaction
-  with `playbackRate != 1.0`, lifecycle clears/resets, and deterministic
-  `renderOffline` output; plus TSan and generic iOS Simulator compile.
-
-Illustrative shape only (not final DabPlayer spelling):
+Milestone 4B adopts DabPlayer `1e3dd742544ced35eab71a5f329acc5e67004371`
+(v1.7.0, DabPlayer ADR 0007) via the additive public per-deck filter
+automation surface on `DabMixer`/`DabDeck`. DabMix consumes only that public
+API and never edits DabPlayer or uses the single-deck equalizer path.
 
 ```swift
 public struct DeckFilterPoint: Sendable, Equatable {
     public var busFrame: Int64
     public var isBypassed: Bool
     public var cutoffHz: Float
+    public init(busFrame: Int64, isBypassed: Bool = false, cutoffHz: Float)
 }
 // On DabDeck:
-public var filterPoints: [DeckFilterPoint] { get }
+public private(set) var filterPoints: [DeckFilterPoint] { get }
 public func setFilterPoints(_ points: [DeckFilterPoint])
 public func clearFilterPoints()
 ```
 
-When this capability lands, DabPlayer's pin is bumped in the same DabMix
-implementation commit that adopts it.
+- Per-deck stereo 2-pole Butterworth-like low-pass (`Q = 1/sqrt(2)`, unity DC
+  gain, no resonance/boost), exact dry bypass by default and on explicit bypass
+  points/before the first point. Cutoff clamps to `20...20_000` Hz and at
+  render time to `min(20_000, sampleRate * 0.45)`.
+- Points normalize to ascending absolute mixed-bus frames (duplicate frames
+  keep the last supplied point). Between consecutive finite points cutoff
+  interpolates exponentially (log-frequency); after the last finite point cut
+  is held; explicit bypass keeps exact dry until a later finite point. Past
+  points apply from the next rendered output frame. Empty input clears the
+  schedule; a new schedule replaces the previous one. `filterPoints` is the
+  read-only normalized view.
+- Fixed 128-output-frame wet/dry smoothing at finite-run start/exit; bypassed
+  frames skip filter state processing and preserve exact legacy output at rate
+  `1.0` and engaged non-unit WSOLA rates.
+- Filtering applies per deck/channel after PCM/WSOLA playback-rate processing
+  and before that deck's gain envelope/declick/scalar gain and shared-bus sum;
+  `DabMixer.volume` remains a post-sum master gain. Filter automation is
+  independent of playback rate and does not alter media timeline,
+  `currentTime`/`renderedFrame`/`duration`/clocks/progress/events, natural end,
+  gain envelopes, or rate schedules.
+- Schedule retained across pause/resume; schedule and filter state clear on
+  explicit clear/empty schedule, prepare/load, seek, stop, unload, terminal
+  failure, natural end, release, and slot reuse; state resets on timeline
+  replacement and inactive/bypass segments. The render callback remains
+  lock-free, allocation-free, and free of Objective-C/actor hops; per-deck
+  double-precision filter state lives in the control block.
+- DabPlayer's `DeckFilterTests` manual-rendering coverage validates bypass
+  exactness, attenuation, interpolation, rate interaction, and lifecycle; see
+  DabPlayer ADR 0007.
 
-### 14.2 Planned public API
+### 14.2 Public API
 
 ```swift
 public struct FilterSweepConfiguration: Sendable, Equatable {
@@ -1503,28 +1530,32 @@ public let filterSweepMinimumCutoffHz: Double?
   - outgoing deck: open cutoff at `startBusFrame`, exponentially closing to
     `minimumCutoffHz` at `endBusFrame`;
   - incoming deck: `minimumCutoffHz` at `startBusFrame`, exponentially opening
-    to open cutoff at `endBusFrame`, with bypass at/after `endBusFrame`;
+    to open cutoff at `endBusFrame - 1`, with explicit bypass at/after
+    `endBusFrame`;
   - both decks' filter schedules are cleared and filter states bypassed/reset
     on finish/cancel and all reset/reuse paths. Preload, gain envelopes,
     incoming rate schedule/restore, transition events, logical entry, progress,
     and clocks are unchanged.
 - `DabMixPlayer.transitionDiagnostics` adds `filterSweepApplied` and
   `filterSweepMinimumCutoffHz` (non-nil only when applied); they are set
-  before `transitionBegan`/`transitionEnded` are emitted, fallback/cancelled/
-  configured transitions report `false`/`nil`, and the diagnostics value
-  retains/clears with its existing session-reset lifecycle. This remains
-  scheduled-state observability, not a hardware audio measurement.
+  before `transitionBegan`/`transitionEnded` are emitted. Transitions that
+  never applied a filter (configured/gapless/fresh/invalid filter plans)
+  report `false`/`nil`; a filtered transition ended by completion or
+  cancellation retains `true` and its minimum cutoff with the appropriate
+  `completed` value. The diagnostics value retains/clears with its existing
+  session-reset lifecycle. This remains scheduled-state observability, not a
+  hardware audio measurement.
 - No filter planning, coefficient generation, locks, allocations, or actor
   hops enter the render callback or tick task; the player only builds/publishes
   schedules on the main actor and DabPlayer evaluates them frame-accurately.
 
-### 14.5 Planned verification
+### 14.5 Verification
 
-- `FilterSweepPlannerTests`: every fallback reason/priority, configuration
-  clamping, base-plan selection (beat-matched, beat-aligned fallback,
-  AutoMix-only, configured fallback, missing plan), read-head timing
-  boundaries, energy confidence/content gates, provenance, confidence,
-  determinism, and no I/O.
+- `FilterSweepTests`: accepted beat-match, beat-aligned fallback, and
+  AutoMix-only plans; base-plan precedence; every fallback reason/priority;
+  configuration cutoff/confidence clamping; timing bounds/read-head filtering;
+  energy confidence/content gates; provenance; confidence; determinism; and no
+  I/O.
 - `DabMixPlayerTests`: staged filter plan clears/consumes with plan lifecycle;
   frame-scheduled filter points per deck for beat-matched and beat-aligned
   schedules; no filter on configured/gapless/mismatched/shortened/stale/
@@ -1539,9 +1570,10 @@ public let filterSweepMinimumCutoffHz: Double?
 
 ### 14.6 Versioning and deferred work
 
-- Implementation is an additive minor (`0.8.0`) once the DabPlayer capability
-  pin is bumped in the same adoption commit; the §14 contract draft alone does
-  not change `DabMix.version`.
+- Implemented as an additive minor (`0.8.0`) with the DabPlayer 1.7.0 pin
+  bump (`1e3dd742544ced35eab71a5f329acc5e67004371`) in the same adoption work;
+  filter sweeps remain opt-in and existing 4A/fallback behavior is unchanged
+  when no filter plan is supplied or accepted.
 - Deferred beyond 4B: arbitrary EQ bands/shelves/boosts, host-supplied effect
   chains/custom `AVAudioUnit`s, key shifting, outgoing-deck tempo changes,
   gradual rate ramps, incoming start-offset/beat-phase selection, automatic

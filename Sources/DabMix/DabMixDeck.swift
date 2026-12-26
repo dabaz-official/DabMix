@@ -16,11 +16,14 @@ protocol DabMixDeck: AnyObject {
     var gain: Float { get set }
     var playbackRate: Float { get set }
     var playbackRateSteps: [DeckPlaybackRatePoint] { get }
+    var filterPoints: [DeckFilterPoint] { get }
 
     func prepare(_ entry: AudioEntry)
     func play(_ entry: AudioEntry, from time: TimeInterval)
     func start(atBusFrame frame: Int64)
     func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64)
+    func setFilterPoints(_ points: [DeckFilterPoint])
+    func clearFilterPoints()
     func resume()
     func pause()
     func stop()
@@ -151,6 +154,10 @@ final class DabMixerDeck: DabMixDeck {
         deck.playbackRateSteps
     }
 
+    var filterPoints: [DeckFilterPoint] {
+        deck.filterPoints
+    }
+
     func prepare(_ entry: AudioEntry) {
         deck.prepare(entry)
     }
@@ -165,6 +172,14 @@ final class DabMixerDeck: DabMixDeck {
 
     func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
         deck.setPlaybackRate(rate, atBusFrame: frame)
+    }
+
+    func setFilterPoints(_ points: [DeckFilterPoint]) {
+        deck.setFilterPoints(points)
+    }
+
+    func clearFilterPoints() {
+        deck.clearFilterPoints()
     }
 
     func resume() {
