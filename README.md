@@ -75,7 +75,6 @@ DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh
 
 ## Documents
 
-- [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
 - [`docs/interface.md`](docs/interface.md) — public API contract, crossfade
   behavior, fallback rules, and known limits
 - [`docs/adr/0001-dual-deck-crossfade.md`](docs/adr/0001-dual-deck-crossfade.md)
