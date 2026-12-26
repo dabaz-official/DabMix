@@ -189,6 +189,12 @@ public final class DabMixPlayer {
     /// Master mixed-bus gain in 0...1; non-finite values become 1.
     public var volume: Float { get set }
 
+    /// Parametric EQ on the shared mixed output; max 16 bands; empty = bypass.
+    public var equalizerBands: [EqualizerBand] { get set }
+
+    /// Overall equalizer gain in dB, clamped to -24...24; non-finite becomes 0.
+    public var equalizerPreampGain: Float { get set }
+
     /// Crossfade duration in whole seconds, clamped to 1...12.
     public var crossfadeSeconds: Int { get set }
 
@@ -397,6 +403,13 @@ affecting playback.
   upcoming entry and preload. The tick loop stops.
 - `volume` routes to the shared mixer's master gain and clamps to `0...1`
   (non-finite input becomes `1`).
+- `equalizerBands` routes to the shared mixer's `AVAudioUnitEQ` after the deck
+  sum and before `volume`/`audioTap`; at most 16 bands are retained and an
+  empty array bypasses EQ. `equalizerPreampGain` routes to the unit's
+  `globalGain`, clamped to `-24...24` dB (non-finite becomes `0`), and applies
+  while the band list is non-empty. Live band/preamp changes update in place;
+  adding the first band or clearing the last band rewires the shared graph
+  while preserving deck playback.
 - `clock()` returns the active deck's `PlayerClock`; it returns `nil` when no
   deck is active.
 

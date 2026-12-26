@@ -246,6 +246,8 @@ private final class FakeDeck: DabMixDeck {
 private final class FakeBus: DabMixBus {
     let sampleRate: Double
     var volume: Float = 1
+    var equalizerBands: [EqualizerBand] = []
+    var equalizerPreampGain: Float = 0
     var renderedFrames: Int64 = 0
     private(set) var decks: [FakeDeck] = []
     var probeResult = DabPCMSourceInfo(isFinite: true, isSeekable: true, duration: 30)
@@ -1662,5 +1664,34 @@ final class DabMixPlayerTests: XCTestCase {
         XCTAssertEqual(context.bus.volume, 1, accuracy: 0.0001)
         context.player.volume = -1
         XCTAssertEqual(context.bus.volume, 0, accuracy: 0.0001)
+    }
+
+    func testEqualizerRoutesToSharedBusAndClamps() {
+        let context = makePlayer()
+        let bands = (0..<20).map { index in
+            EqualizerBand(frequency: Float(100 + index * 500), gain: 3)
+        }
+        context.player.equalizerBands = bands
+        XCTAssertEqual(context.player.equalizerBands.count, 16)
+        XCTAssertEqual(context.bus.equalizerBands.count, 16)
+        XCTAssertEqual(context.bus.equalizerBands.first?.frequency, 100)
+        XCTAssertEqual(context.bus.equalizerBands.last?.frequency, 7_600)
+
+        context.player.equalizerPreampGain = -6
+        XCTAssertEqual(context.player.equalizerPreampGain, -6)
+        XCTAssertEqual(context.bus.equalizerPreampGain, -6)
+        context.player.equalizerPreampGain = 100
+        XCTAssertEqual(context.player.equalizerPreampGain, 24)
+        XCTAssertEqual(context.bus.equalizerPreampGain, 24)
+        context.player.equalizerPreampGain = -100
+        XCTAssertEqual(context.player.equalizerPreampGain, -24)
+        XCTAssertEqual(context.bus.equalizerPreampGain, -24)
+        context.player.equalizerPreampGain = .nan
+        XCTAssertEqual(context.player.equalizerPreampGain, 0)
+        XCTAssertEqual(context.bus.equalizerPreampGain, 0)
+
+        context.player.equalizerBands = []
+        XCTAssertEqual(context.player.equalizerBands, [])
+        XCTAssertEqual(context.bus.equalizerBands, [])
     }
 }

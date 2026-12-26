@@ -127,6 +127,9 @@ private final class OfflineMixBus: DabMixBus {
         }
     }
 
+    var equalizerBands: [EqualizerBand] = []
+    var equalizerPreampGain: Float = 0
+
     var renderedFrames: Int64 { core.busFrames }
 
     init(sampleRate: Double, clips: [String: OfflineClip]) throws {

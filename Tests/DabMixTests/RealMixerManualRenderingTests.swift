@@ -179,6 +179,15 @@ final class RealMixerManualRenderingTests: XCTestCase {
         )
     }
 
+    private func rms(_ samples: [Float], range: Range<Int>) -> Double {
+        var sum = 0.0
+        for index in range {
+            let value = Double(samples[index])
+            sum += value * value
+        }
+        return (sum / Double(range.count)).squareRoot()
+    }
+
     private func makeContext(
         crossfadeSeconds: Int,
         targetBufferDuration: TimeInterval = 1.1
@@ -1114,6 +1123,55 @@ final class RealMixerManualRenderingTests: XCTestCase {
             context.player.state == .stopped
         }
         XCTAssertTrue(stopped)
+    }
+
+    func testRealMixerEqualizerAndPreampAffectSharedOutput() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = try writeTonesFLAC(
+            named: "equalizer.flac",
+            tones: [(frequency: 1_000, amplitude: 0.25)],
+            duration: 1.0,
+            in: directory
+        )
+        let context = makeContext(crossfadeSeconds: 6)
+        context.player.equalizerBands = [
+            EqualizerBand(frequency: 1_000, bandwidth: 1.0, gain: 0, isEnabled: true)
+        ]
+        context.player.equalizerPreampGain = -12
+        context.player.play(makeEntry("eq", url: url))
+        let started = await waitUntil {
+            context.player.state == .playing(entryID: "eq")
+        }
+        XCTAssertTrue(started)
+
+        let preampOutput = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 2_000,
+            chunk: 160
+        )
+        let referenceRMS = 0.25 / 2.0.squareRoot()
+        let preampRMS = rms(preampOutput.left, range: 800..<1_900)
+        XCTAssertEqual(
+            preampRMS,
+            referenceRMS * pow(10.0, -12.0 / 20.0),
+            accuracy: referenceRMS * 0.03
+        )
+
+        context.player.equalizerPreampGain = 0
+        context.player.equalizerBands = [
+            EqualizerBand(frequency: 1_000, bandwidth: 1.0, gain: -24, isEnabled: true)
+        ]
+        let cutOutput = try render(
+            player: context.player,
+            bus: context.bus,
+            totalFrames: 4_000,
+            chunk: 160
+        )
+        let cutRMS = rms(cutOutput.left, range: 2_200..<3_900)
+        XCTAssertLessThan(cutRMS, referenceRMS * 0.3)
+        XCTAssertGreaterThan(cutRMS, 0.000_01)
     }
 
     func testPlayerMakePCMReaderAnalyzesActiveAndPrefetchedEntries() async throws {

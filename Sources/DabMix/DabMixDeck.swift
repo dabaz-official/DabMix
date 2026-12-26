@@ -46,6 +46,8 @@ protocol DabMixDeckDelegate: AnyObject {
 @MainActor
 protocol DabMixBus: AnyObject {
     var volume: Float { get set }
+    var equalizerBands: [EqualizerBand] { get set }
+    var equalizerPreampGain: Float { get set }
     var renderedFrames: Int64 { get }
     var sampleRate: Double { get }
     func makeDeck(id: String) -> (any DabMixDeck)?
@@ -93,6 +95,16 @@ final class DabMixerBus: DabMixBus, DabMixerDelegate {
     var volume: Float {
         get { mixer.volume }
         set { mixer.volume = newValue }
+    }
+
+    var equalizerBands: [EqualizerBand] {
+        get { mixer.equalizerBands }
+        set { mixer.equalizerBands = newValue }
+    }
+
+    var equalizerPreampGain: Float {
+        get { mixer.equalizerPreampGain }
+        set { mixer.equalizerPreampGain = newValue }
     }
 
     var renderedFrames: Int64 { mixer.renderedFrames }

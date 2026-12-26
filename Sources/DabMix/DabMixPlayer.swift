@@ -167,6 +167,25 @@ public final class DabMixPlayer {
         }
     }
 
+    /// Parametric equalizer bands applied to the shared mixed output after the
+    /// deck sum and before master volume. At most 16 bands are retained; an
+    /// empty array disables EQ and restores the direct path.
+    public var equalizerBands: [EqualizerBand] {
+        get { bus.equalizerBands }
+        set { bus.equalizerBands = Array(newValue.prefix(16)) }
+    }
+
+    /// Overall equalizer gain in decibels, clamped to `-24...24`; non-finite
+    /// input becomes `0`. It applies while ``equalizerBands`` is non-empty;
+    /// an empty band list keeps the equalizer bypassed.
+    public var equalizerPreampGain: Float {
+        get { bus.equalizerPreampGain }
+        set {
+            let value = newValue.isFinite ? newValue : 0
+            bus.equalizerPreampGain = min(max(value, -24), 24)
+        }
+    }
+
     var crossfadeSecondsStorage: Int
     /// Crossfade duration in whole seconds. Values outside `1...12` are
     /// clamped; the default is `6`.
