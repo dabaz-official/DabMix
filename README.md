@@ -50,6 +50,13 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift build
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 ```
 
+Optional macOS audio-hardware validation (uses the current default output
+route; skipped by the normal suite unless enabled):
+
+```sh
+DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh
+```
+
 ## Documents
 
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
@@ -63,3 +70,5 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
   — architecture decision for AutoMix planning and fallback
 - [`docs/adr/0004-beat-matched-transitions.md`](docs/adr/0004-beat-matched-transitions.md)
   — architecture decision for beat-matched planning and per-deck rate application
+- [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
+  recorded hardware validation results and limits

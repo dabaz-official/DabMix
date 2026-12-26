@@ -426,6 +426,18 @@ public actor TrackAnalyzer {
   public DabPlayer PCM/decode-to-analysis provider exists yet, so automatic
   analysis of the actively playing/streaming entry is not included in this
   milestone.
+- **Product integration decision (2026-12-26):** DabMusic will not add a
+  second decoder for analysis. The long-term direction is an additive,
+  optional, service-agnostic DabPlayer public decoded-PCM chunk
+  provider/reader (covering local, remote, streaming, playing, and prefetched
+  `AudioEntry` sources with mono/stereo Float32, sample rate, frame count,
+  position/timestamp, cancellation/backpressure, and safe off-render
+  consumption, without changing resolver/preload semantics). Until that
+  interface and pin exist, DabMusic keeps AutoMix disabled; `TrackAnalyzer`
+  and the planners remain available for host-supplied inputs, and absent
+  analysis always falls back to the configured crossfade. `contentKey` stays
+  host-supplied (for example song ID plus quality/version, or a local file
+  identifier).
 
 ## 8. Real-time and concurrency rules
 
@@ -657,7 +669,10 @@ public struct AutoMixPlanner: Sendable {
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 62 tests pass locally.
+- **Current test coverage:** 62 offline tests pass locally; 1 gated macOS
+  hardware validation test is skipped by default and passes with
+  `DABMIX_MAC_REALTIME_VALIDATION=1` (see
+  [`macos-realtime-validation.md`](macos-realtime-validation.md)).
   - `CrossfadeTests` covers config clamping, equal-power curve values,
     monotonicity, and schedule/fallback planning.
   - `DabMixPlayerTests` covers the state machine, preload, preload-failure
@@ -701,6 +716,13 @@ public struct AutoMixPlanner: Sendable {
     duration/coverage rules, pair geometry/currentTime/no-aligned-beat,
     desired-start/tie-break selection, accepted rates/confidence/provenance,
     fallbackPlan layering, and determinism.
+  - `MacRealtimeValidationTests` (gated by `DABMIX_MAC_REALTIME_VALIDATION=1`)
+    runs real-time hardware playback of a beat-matched transition through a
+    real `DabMixerBus`, checks incoming rate/clock, frame-scheduled restore,
+    transition/end events, tap PCM, underruns, and natural end. Three
+    consecutive hardware runs passed on AirPods Pro 24 kHz with listener
+    audibility confirmation; see
+    [`macos-realtime-validation.md`](macos-realtime-validation.md).
 - **Unknown-duration fallback coverage:** the sample-level unknown-duration
   fallback check lives in the injected-bus `ManualRenderingTests`; the
   real-mixer tests cover crossfade, short-track handoff, and failed-preload
@@ -719,8 +741,11 @@ public struct AutoMixPlanner: Sendable {
 - **Seek during transition:** seeking cancels the transition rather than
   seeking both decks together; hosts must treat the transition as ended.
 - **Analysis input boundary:** the host must supply decoded mono PCM and a
-  stable content key; automatic analysis of active `DabPlayer` playback/streams
-  waits for a public PCM/chunk provider decision.
+  stable content key. Per the 2026-12-26 product decision, DabMusic defers
+  enabling AutoMix until DabPlayer adds an optional public decoded-PCM
+  chunk/reader interface; DabMusic will not implement a separate decoder.
+  Missing analysis falls back to configured crossfade, and the host-fed
+  `TrackAnalyzer`/planner APIs remain usable in the meantime.
 - **Analysis algorithm limits:** tempo search is bounded to `80...180` BPM,
   key detection is major/minor only, energy uses 250 ms windows, and there is no
   structural/modulation segmentation. All features are advisory and carry
@@ -737,6 +762,16 @@ public struct AutoMixPlanner: Sendable {
   already-started plans use the player's configured crossfade semantics.
   Analysis/planning still do not run automatically from `DabPlayer`
   playback/streams.
+- **Hardware validation and event timing:** macOS real-time validation on the
+  current default AirPods Pro Bluetooth 24 kHz route is recorded in
+  [`macos-realtime-validation.md`](macos-realtime-validation.md); built-in
+  speakers (44.1 kHz), iOS devices, route changes during a beat-matched fade,
+  and subjective WSOLA quality/overload stress remain manual follow-ups.
+  `transitionBegan`/`currentEntryChanged` are emitted when the transition
+  schedule is installed (the existing 0.15 s scheduling lead before audible
+  fade start), while `transitionEnded` is reconciled on a tick; wall-clock
+  event delta for a 1.0 s fade is about 1.14 s even though the rendered fade is
+  exactly 1.0 s.
 - **Milestone 4A beat-match limits:** the outgoing deck stays at rate `1.0`;
   only the incoming deck is time-stretched to `outgoingBPM / incomingBPM`
   within the configured adjustment window and restored to `1.0` at transition
