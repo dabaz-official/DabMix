@@ -4,11 +4,12 @@
 > analysis), Milestone 3 (AutoMix planning and frame-scheduled player
 > integration), Milestone 4A (beat-matched crossfade with per-deck
 > pitch-preserving rate), optional PCM-reader analysis input, bounded-memory
-> streaming analysis, and transition-rate diagnostics are implemented against
-> DabPlayer `6740e5ce1a99c2c19cff12f2f57f7d2d998ce651`. EQ/filter sweeps and
-> other smart DSP (Milestone 4B) remain future work. The project contract in
-> [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
-> public behavior and limits of the current implementation.
+> streaming analysis, transition-rate diagnostics, and DabPlayer 1.6.0
+> full-entry prefetched reader reuse/source preflight adoption are implemented
+> against DabPlayer `1d50e91f43b8c7703b4601cbd78bcd1ec2f4481a`. EQ/filter
+> sweeps and other smart DSP (Milestone 4B) remain future work. The project
+> contract in [`AGENTS.md`](../AGENTS.md) is authoritative; this document
+> describes the public behavior and limits of the current implementation.
 
 ## 1. Scope and boundary
 
@@ -43,7 +44,7 @@ audio content or caller-supplied identifiers (see §7).
 
 ## 2. DabPlayer dependency and public API used
 
-DabPlayer pin: `6740e5ce1a99c2c19cff12f2f57f7d2d998ce651` (recorded in
+DabPlayer pin: `1d50e91f43b8c7703b4601cbd78bcd1ec2f4481a` (recorded in
 `Package.swift`, `Package.resolved`, and `AGENTS.md`).
 
 DabMix uses the additive public multi-deck surface from DabPlayer:
@@ -59,9 +60,12 @@ DabMix uses the additive public multi-deck surface from DabPlayer:
   `DabMixerRenderingError`, and `DabMixer.renderOffline(frames:)` for
   deterministic offline manual-rendering tests
 - optional decoded-PCM analysis input:
-  `DabPCMReader`, `DabPCMReaderOptions`, `DabPCMChannelLayout`,
-  `DabPCMChunk`, `DabPCMReaderError`, and `DabMixer.makePCMReader(for:options:)`
-  for active/prefetched attachment or standalone decode
+  `DabPCMReader`, `DabPCMReaderOptions`, `DabPCMReaderMode`,
+  `DabPCMChannelLayout`, `DabPCMChunk`, `DabPCMSourceInfo`,
+  `DabPCMReaderError`, `DabPCMReader.probe`, `DabMixer.makePCMReader(for:options:)`,
+  and `DabMixer.probePCMEntry(_:)` for active/prefetched attachment (including
+  `.fullEntry` decode-ahead disk-spooled reuse), standalone decode, and source
+  finiteness/duration preflight
 - core types `AudioEntry`, `AudioSource`, `ResolveReason`/resolvers,
   `PlayerState`, `PlayerProgress`, `PlayerClock`, `PlayerError`, and
   `DabPlayerConfiguration`
@@ -81,7 +85,7 @@ Events are delivered in order on the main actor.
 
 ```swift
 public enum DabMix {
-    public static let version = "0.6.0"
+    public static let version = "0.7.0"
 }
 
 public struct DabMixConfiguration: Sendable, Equatable {
@@ -198,6 +202,11 @@ public final class DabMixPlayer {
         for entry: AudioEntry,
         options: DabPCMReaderOptions = DabPCMReaderOptions()
     ) -> DabPCMReader
+
+    /// Preflights finiteness/seekability/duration before choosing analysis.
+    public func probePCMEntry(
+        _ entry: AudioEntry
+    ) async throws -> DabPCMSourceInfo
 }
 ```
 
@@ -206,8 +215,24 @@ prefetched/loading/ready/paused/buffering shared-mixer deck attach to that
 producer's decoded PCM hub without opening another resolver/network/decoder
 path; any other entry falls back to `DabPCMReader.open` (independent standalone
 decode). Reading or cancelling a reader never changes playback state, queue,
-rate, gain, ring consumption, or events. See §7 and DabPlayer's interface for
-chunk/backpressure semantics.
+rate, gain, ring consumption, or events. `DabPCMReaderOptions.mode` defaults to
+`.playbackWindow`; `.fullEntry` requests the attached prefetched/ready
+producer to decode ahead to EOF and spool playback overflow to temporary disk,
+so the reader receives the entry from frame 0 through EOF without a second
+resolver/source/decoder pass while playback preload/start/ring contents stay
+unchanged. Standalone readers ignore the mode (they already decode to EOF).
+See §7, §12, and DabPlayer's interface/ADR 0006 for chunk, spool, overflow,
+backpressure, history-window, and cancellation semantics.
+
+`probePCMEntry(_:)` is the public source preflight: for an active/prefetched
+entry owned by this player's mixer it reuses that deck producer's already
+opened metadata when available without another resolver/source call; otherwise
+it delegates to `DabPCMReader.probe` (fresh `.prefetch` resolver/header/
+container inspection, not cached with a later reader) and throws structured
+`DabPCMReaderError`. It returns `DabPCMSourceInfo(isFinite:isSeekable:duration:)`
+where `isFinite` is true only for a seekable source with a known positive
+duration. Hosts can skip unknown/live sources before requesting `.fullEntry`
+analysis.
 
 `transitionDiagnostics` is a read-only host observability snapshot, not a
 control surface: while a transition is active it reports the outgoing/incoming
@@ -490,9 +515,17 @@ public actor TrackAnalyzer {
   concurrently with analysis is unsupported because cancellation and EOF are
   both surfaced as `nextChunk() == nil`; cancel the analysis task or let the
   analyzer own the reader. Reader options are host-chosen; attached readers
-  have bounded playback-history/queue behavior documented by DabPlayer and may
-  fail with `.bufferOverflow` if the consumer is too slow for the chosen
-  `maximumBufferedFrames`.
+  have bounded playback-history/queue behavior documented by DabPlayer. A
+  slow attached reader fails with `.bufferOverflow` without affecting
+  playback. `.playbackWindow` (default) attached to a long prefetched entry
+  cannot read past that producer's playback ring/history capacity; `.fullEntry`
+  enables full-entry decode-ahead reuse (temporary disk spool for overflow)
+  from frame 0 through EOF for a prefetched/ready producer, while an
+  already-playing entry whose history was evicted or a late second reader may
+  start at the retained window. Source preflight via
+  `DabMixPlayer.probePCMEntry` reuses producer metadata for owned entries and
+  otherwise performs a fresh `.prefetch` resolver/header/container probe;
+  failures are `DabPCMReaderError`.
 - **Tempo and beat grid:** 10 ms RMS onset envelope and normalized
   autocorrelation in the `80...180` BPM search range; beat phase is selected by
   maximizing onset strength on the periodic grid. `bpm == 0`, empty
@@ -539,17 +572,19 @@ public actor TrackAnalyzer {
   `DabPCMReader.open`). No analysis runs automatically; the host explicitly
   invokes it.
 - **Product integration decision (2026-12-26):** DabMusic will not add a
-  second decoder for analysis. DabPlayer `6740e5c` now provides the optional
-  public decoded-PCM `DabPCMReader` capability (chunk layout, timeline/trim,
-  attached active/prefetch reuse, standalone decode, cancellation/backpressure
-  semantics, ADR 0005); DabMix exposes `DabMixPlayer.makePCMReader` and
+  second decoder for analysis. DabPlayer `1d50e91` (1.6.0) provides the public
+  decoded-PCM `DabPCMReader` capability (chunk layout, timeline/trim,
+  attached active/prefetch reuse including `.fullEntry` decode-ahead
+  disk-spooled reuse, standalone decode, cancellation/backpressure semantics,
+  and `DabPCMSourceInfo` preflight; ADRs 0005/0006); DabMix exposes
+  `DabMixPlayer.makePCMReader`, `DabMixPlayer.probePCMEntry`, and
   `TrackAnalyzer.analyze(contentKey:reader:)` to consume it. DabMusic may
   enable AutoMix when ready; until then crossfade works unchanged and absent
   analysis falls back to configured crossfade. `contentKey` stays host-supplied
   (for example song ID plus quality/version, or a local file identifier);
-  reader/provider limits (bounded history/queue, slow attached reader
-  `.bufferOverflow`, standalone independent decode, unknown-duration stream
-  needing cancellation/end) remain documented in DabPlayer and §12.
+  reader/provider limits (ring-window vs `.fullEntry` spool, slow attached
+  reader `.bufferOverflow`, standalone independent decode, unknown-duration
+  stream probe/cancellation) remain documented in DabPlayer and §12.
 
 ## 8. Real-time and concurrency rules
 
@@ -780,13 +815,15 @@ public struct AutoMixPlanner: Sendable {
   per-deck rate application, and DabPlayer pin adoption moved it to `0.4.0`;
   optional PCM-reader analysis input and DabPlayer pin adoption moved it to
   `0.5.0`; bounded-memory streaming analysis (algorithm version `"2"`) and
-  additive transition-rate diagnostics move it to `0.6.0`.
+  additive transition-rate diagnostics move it to `0.6.0`; DabPlayer 1.6.0
+  full-entry prefetched reader/source-preflight adoption and additive
+  `probePCMEntry` move it to `0.7.0`.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 70 offline tests pass locally; 1 gated macOS
+- **Current test coverage:** 72 offline tests pass locally; 1 gated macOS
   hardware validation test is skipped by default and passes with
   `DABMIX_MAC_REALTIME_VALIDATION=1` (see
   [`macos-realtime-validation.md`](macos-realtime-validation.md)).
@@ -803,7 +840,8 @@ public struct AutoMixPlanner: Sendable {
     strategy staging, stale provenance fallback, and no rate application on
     fallback) with frame-level fake decks and bus, plus active/ended/cancelled
     `transitionDiagnostics` snapshots delivered from delegate callbacks and
-    cleared by session reset.
+    cleared by session reset, plus `probePCMEntry` forwarding through
+    `DabMixBus` without changing idle playback state.
   - `ManualRenderingTests` drives `DabMixPlayer` through an AVAudioEngine
     offline manual-rendering bus (`DabMixBus` test implementation) and checks
     rendered PCM samples for equal-power crossfade per frame, exact overlap
@@ -821,7 +859,10 @@ public struct AutoMixPlanner: Sendable {
     plan with per-deck WSOLA incoming rate, media-span-corrected equal-power
     envelopes, rate restore, ended diagnostics, and natural end on real rendered
     PCM, and `DabMixPlayer.makePCMReader` attached active/prefetched-entry
-    analysis via `TrackAnalyzer` without changing playback state.
+    analysis via `TrackAnalyzer` without changing playback state, plus
+    `probePCMEntry` producer-metadata reuse, `DabPCMReaderError` propagation,
+    and `.fullEntry` attached analysis of a prefetched entry larger than the
+    playback ring with spooled overflow and no duplicate resolver call.
   - `StreamingAnalysisTests` verifies arbitrary chunk boundaries produce the
     same analysis as full-array input and a 9-minute incremental stream stays
     within the bounded 256-frame key buffer while producing expected duration,
@@ -830,7 +871,9 @@ public struct AutoMixPlanner: Sendable {
     analysis equivalence, cache-hit reader cancellation without consuming,
     propagated `DabPCMReaderError`, chunk timeline/contiguity/sample-rate/
     stereo-length validation, mono downmix, invalid sample errors, empty
-    streams, and task cancellation cancelling the reader.
+    streams, and task cancellation cancelling the reader. The production
+    `DabMixerBus`/`DabMixPlayer` path is additionally covered for `.fullEntry`
+    prefetched decode-ahead analysis and `probePCMEntry` forwarding/reuse.
   - `TrackAnalysisTests` covers silent-input confidence, synthetic 120 BPM
     click-track tempo/beat grid/cue points, major/minor triad key detection,
     energy curve and peak cue, deterministic results, cache reuse, cache key
@@ -879,13 +922,22 @@ public struct AutoMixPlanner: Sendable {
   windows are rejected (`invalidReaderAudio`) rather than cached under the
   full content key. Attached readers reuse active/prefetched decode/network
   paths but have bounded history/queue and can fail with `.bufferOverflow` for
-  slow consumers; standalone readers decode independently and apply
-  backpressure without engine/output; unknown-duration streams have
-  `entryDuration == nil` and need end-of-stream or cancellation. Provider errors
-  propagate as `DabPCMReaderError`. Reader input is consumed incrementally into
-  fixed-size feature accumulators; no complete PCM buffer is retained, so
-  working memory does not grow with track length (returned feature arrays still
-  scale with duration; see §7).
+  slow consumers; with default `.playbackWindow` a prefetched reader is
+  limited by the producer's playback ring/history until playback consumes.
+  `DabMixPlayer.probePCMEntry` reuses owned producer metadata or performs a
+  fresh `.prefetch` probe to report `DabPCMSourceInfo`; after preflight,
+  `options.mode = .fullEntry` lets a prefetched/ready producer decode ahead to
+  EOF, spooling playback overflow to temporary disk, so analysis gets frame 0
+  through EOF without a second resolver/network/decode pass while playback
+  preload/ring state stays unchanged. Late `.fullEntry` attachment after
+  history eviction starts at the retained window (and standalone readers
+  ignore the mode, decoding independently). Unknown-duration streams have
+  `entryDuration == nil` and need end-of-stream or cancellation; probe reports
+  them non-finite. Provider errors propagate as `DabPCMReaderError`. Reader
+  input is consumed incrementally into fixed-size feature accumulators; no
+  complete PCM buffer is retained, so working memory does not grow with track
+  length (returned feature arrays still scale with duration; injected
+  `.fullEntry` disk spool scales with decode-ahead length; see §7).
 - **Analysis algorithm limits:** tempo search is bounded to `80...180` BPM,
   key detection is major/minor only with a bounded streaming stride sample of
   at most 256 chroma windows, energy uses 250 ms windows, and there is no

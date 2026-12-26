@@ -92,6 +92,8 @@ decoding, streaming, network, and service logic.
 - Long-track/live-stream analysis memory needs were addressed by ADR 0006's
   bounded-memory streaming analyzer; revisit if hosts need built-in duration
   caps or a different incremental key estimator.
+- Full-entry prefetched reuse and source preflight were adopted from DabPlayer
+  1.6.0 in ADR 0007.
 - Hosts need to attach to a reader after history eviction with full-track
   analysis, or need an explicit partial-analysis result with an offset/limit
   contract.

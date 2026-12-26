@@ -193,6 +193,8 @@ private final class FakeBus: DabMixBus {
     var volume: Float = 1
     var renderedFrames: Int64 = 0
     private(set) var decks: [FakeDeck] = []
+    var probeResult = DabPCMSourceInfo(isFinite: true, isSeekable: true, duration: 30)
+    private(set) var probedEntryIDs: [String] = []
 
     init(sampleRate: Double) {
         self.sampleRate = sampleRate
@@ -202,6 +204,11 @@ private final class FakeBus: DabMixBus {
         let deck = FakeDeck(sampleRate: sampleRate)
         decks.append(deck)
         return deck
+    }
+
+    func probePCMEntry(_ entry: AudioEntry) async throws -> DabPCMSourceInfo {
+        probedEntryIDs.append(entry.id)
+        return probeResult
     }
 }
 
@@ -1149,6 +1156,18 @@ final class DabMixPlayerTests: XCTestCase {
         context.player.tick()
         XCTAssertEqual(deckA.preparedEntries.map(\.id), ["c"])
         XCTAssertEqual(deckA.state, .loading(entryID: "c"))
+    }
+
+    func testProbePCMEntryForwardsThroughBusWithoutChangingPlayback() async throws {
+        let context = makePlayer()
+        let expected = DabPCMSourceInfo(isFinite: false, isSeekable: false, duration: nil)
+        context.bus.probeResult = expected
+        let entry = makeEntry("probe-target")
+        let info = try await context.player.probePCMEntry(entry)
+        XCTAssertEqual(info, expected)
+        XCTAssertEqual(context.bus.probedEntryIDs, ["probe-target"])
+        XCTAssertEqual(context.player.state, .idle)
+        XCTAssertNil(context.player.currentEntry)
     }
 
     func testVolumeRoutesToSharedBusAndClamps() {

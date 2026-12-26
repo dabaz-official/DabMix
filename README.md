@@ -7,8 +7,9 @@ for transitions between tracks on iOS and macOS.
 > analysis with a versioned local cache), Milestone 3 (AutoMix planning with
 > frame-scheduled player integration), Milestone 4A (beat-matched crossfade
 > with per-deck pitch-preserving rate), optional PCM-reader analysis input,
-> bounded-memory streaming analysis, and transition-rate diagnostics are
-> implemented. EQ/filter sweeps and other smart DSP remain future work. See
+> bounded-memory streaming analysis, transition-rate diagnostics, and DabPlayer
+> 1.6.0 full-entry prefetched reader reuse/source preflight are implemented.
+> EQ/filter sweeps and other smart DSP remain future work. See
 > [`docs/interface.md`](docs/interface.md) for the public contract.
 
 ## Scope
@@ -28,7 +29,8 @@ DabMix owns:
   deck rate application with layered AutoMix/configured fallback, plus
   read-only `transitionDiagnostics` for applied rate/restore observability
 - optional decoded-PCM reader input from DabPlayer for host-invoked track
-  analysis (active/prefetched attach or standalone decode), with cache and
+  analysis (active/prefetched attach or standalone decode), with `.fullEntry`
+  prefetched decode-ahead reuse, `probePCMEntry` source preflight, cache, and
   fallback behavior unchanged
 
 DabMix deliberately does not own:
@@ -80,5 +82,7 @@ DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh
   — architecture decision for optional PCM-reader analysis input
 - [`docs/adr/0006-bounded-streaming-analysis-and-diagnostics.md`](docs/adr/0006-bounded-streaming-analysis-and-diagnostics.md)
   — architecture decision for bounded-memory streaming analysis and transition diagnostics
+- [`docs/adr/0007-dabplayer-1.6-full-entry-reader-adoption.md`](docs/adr/0007-dabplayer-1.6-full-entry-reader-adoption.md)
+  — architecture decision for DabPlayer 1.6.0 full-entry prefetched reader reuse and source preflight adoption
 - [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
   recorded hardware validation results and limits

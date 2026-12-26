@@ -8,5 +8,5 @@ import Foundation
 /// and UI stay outside this package.
 public enum DabMix {
     /// Semantic version of the package's current contract.
-    public static let version = "0.6.0"
+    public static let version = "0.7.0"
 }

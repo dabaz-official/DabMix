@@ -47,6 +47,7 @@ protocol DabMixBus: AnyObject {
         for entry: AudioEntry,
         options: DabPCMReaderOptions
     ) -> DabPCMReader
+    func probePCMEntry(_ entry: AudioEntry) async throws -> DabPCMSourceInfo
 }
 
 extension DabMixBus {
@@ -55,6 +56,10 @@ extension DabMixBus {
         options: DabPCMReaderOptions
     ) -> DabPCMReader {
         DabPCMReader.open(entry: entry, options: options)
+    }
+
+    func probePCMEntry(_ entry: AudioEntry) async throws -> DabPCMSourceInfo {
+        try await DabPCMReader.probe(entry: entry)
     }
 }
 
@@ -99,6 +104,10 @@ final class DabMixerBus: DabMixBus, DabMixerDelegate {
         options: DabPCMReaderOptions
     ) -> DabPCMReader {
         mixer.makePCMReader(for: entry, options: options)
+    }
+
+    func probePCMEntry(_ entry: AudioEntry) async throws -> DabPCMSourceInfo {
+        try await mixer.probePCMEntry(entry)
     }
 
     func dabMixer(_ mixer: DabMixer, deckID: DeckID, didEmit event: DeckEvent) {

@@ -41,6 +41,24 @@ private actor FailOnceResolver {
     }
 }
 
+private actor CountingResolver {
+    private var calls = 0
+    let url: URL
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    var callCount: Int {
+        calls
+    }
+
+    func resolve(_ reason: ResolveReason) async throws -> AudioSource {
+        calls += 1
+        return .file(url: url)
+    }
+}
+
 @MainActor
 final class RealMixerManualRenderingTests: XCTestCase {
     private let sampleRate: Double = 8_000
@@ -117,13 +135,14 @@ final class RealMixerManualRenderingTests: XCTestCase {
     }
 
     private func makeContext(
-        crossfadeSeconds: Int
+        crossfadeSeconds: Int,
+        targetBufferDuration: TimeInterval = 1.1
     ) -> (player: DabMixPlayer, bus: DabMixerBus, recorder: RealMixerEventRecorder) {
         let configuration = DabMixConfiguration(
             crossfadeSeconds: crossfadeSeconds,
             player: DabPlayerConfiguration(
                 startupBufferDuration: 0.02,
-                targetBufferDuration: 1.1,
+                targetBufferDuration: targetBufferDuration,
                 outputSampleRate: sampleRate,
                 retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
             )
@@ -714,6 +733,104 @@ final class RealMixerManualRenderingTests: XCTestCase {
         XCTAssertEqual(prefetchedAnalysis.duration, 1.5, accuracy: 0.05)
         XCTAssertEqual(prefetchedAnalysis.sampleRate, sampleRate, accuracy: 1e-9)
         XCTAssertEqual(prefetchedAnalysis.energy.peak, 0.5, accuracy: 0.01)
+        XCTAssertEqual(context.player.state, .playing(entryID: "a"))
+        XCTAssertEqual(context.player.currentEntry?.id, "a")
+        XCTAssertEqual(context.bus.mixer.decks[1].state, .ready(entryID: "b"))
+        XCTAssertEqual(context.bus.mixer.decks[1].renderedFrame, 0)
+    }
+
+    func testProbePCMEntryReusesProducerAndFullEntryPrefetchedAnalysis() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = try writeFLAC(
+            named: "full-a.flac",
+            amplitude: 0.25,
+            duration: 1.0,
+            in: directory
+        )
+        let urlB = try writeFLAC(
+            named: "full-b.flac",
+            amplitude: 0.5,
+            duration: 1.5,
+            in: directory
+        )
+        let resolverA = CountingResolver(url: urlA)
+        let resolverB = CountingResolver(url: urlB)
+        let entryA = AudioEntry(
+            id: "a",
+            source: nil,
+            resolver: { reason in try await resolverA.resolve(reason) }
+        )
+        let entryB = AudioEntry(
+            id: "b",
+            source: nil,
+            resolver: { reason in try await resolverB.resolve(reason) }
+        )
+        // Ring capacity is 4096 frames (0.512 s), shorter than entry B, so
+        // full-entry attach must spool the overflow to reach EOF.
+        let context = makeContext(
+            crossfadeSeconds: 6,
+            targetBufferDuration: 0.5
+        )
+        defer { context.player.stop() }
+
+        context.player.play(entryA)
+        let startedA = await waitUntil {
+            context.player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(startedA)
+        let callsABefore = await resolverA.callCount
+        let activeInfo = try await context.player.probePCMEntry(entryA)
+        XCTAssertTrue(activeInfo.isFinite)
+        XCTAssertTrue(activeInfo.isSeekable)
+        XCTAssertEqual(activeInfo.duration ?? -1, 1.0, accuracy: 0.05)
+        let callsAAfter = await resolverA.callCount
+        XCTAssertEqual(callsAAfter, callsABefore)
+
+        let missing = makeEntry(
+            "missing",
+            url: directory.appendingPathComponent("missing.flac")
+        )
+        do {
+            _ = try await context.player.probePCMEntry(missing)
+            XCTFail("expected DabPCMReaderError")
+        } catch let error as DabPCMReaderError {
+            XCTAssertFalse(error.message.isEmpty)
+        }
+
+        context.player.replaceUpcoming([entryB])
+        let preloaded = await waitUntil {
+            isPreloadReady(context.player)
+        }
+        XCTAssertTrue(preloaded)
+        let callsBBefore = await resolverB.callCount
+        XCTAssertEqual(callsBBefore, 1)
+        let upcomingInfo = try await context.player.probePCMEntry(entryB)
+        XCTAssertTrue(upcomingInfo.isFinite)
+        XCTAssertTrue(upcomingInfo.isSeekable)
+        XCTAssertEqual(upcomingInfo.duration ?? -1, 1.5, accuracy: 0.05)
+        let callsBAfterProbe = await resolverB.callCount
+        XCTAssertEqual(callsBAfterProbe, callsBBefore)
+
+        var options = DabPCMReaderOptions(
+            channelLayout: .mono,
+            maximumChunkFrames: 1_024,
+            maximumBufferedFrames: 65_536
+        )
+        options.mode = .fullEntry
+        let reader = context.player.makePCMReader(for: entryB, options: options)
+        let analyzer = TrackAnalyzer(
+            cacheDirectory: directory.appendingPathComponent("analysis-cache")
+        )
+        let analysis = try await analyzer.analyze(
+            contentKey: "full-entry-b",
+            reader: reader
+        )
+        XCTAssertEqual(analysis.duration, 1.5, accuracy: 0.05)
+        XCTAssertEqual(analysis.sampleRate, sampleRate, accuracy: 1e-9)
+        XCTAssertEqual(analysis.energy.peak, 0.5, accuracy: 0.01)
+        let callsBAfterAnalysis = await resolverB.callCount
+        XCTAssertEqual(callsBAfterAnalysis, callsBBefore)
         XCTAssertEqual(context.player.state, .playing(entryID: "a"))
         XCTAssertEqual(context.player.currentEntry?.id, "a")
         XCTAssertEqual(context.bus.mixer.decks[1].state, .ready(entryID: "b"))

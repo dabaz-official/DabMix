@@ -374,15 +374,34 @@ public final class DabMixPlayer {
     /// player's shared `DabMixer`, the reader attaches to that producer's
     /// decoded PCM hub and reuses its resolver/decoder/network/trim/seek work
     /// without opening another connection. Otherwise it falls back to a
-    /// standalone decode (`DabPCMReader.open`). Creating, consuming, or
-    /// cancelling the reader never changes playback state, queue, rate, gain,
-    /// or ring consumption. The caller owns the returned reader; `TrackAnalyzer`
-    /// consumes and cancels it during analysis.
+    /// standalone decode (`DabPCMReader.open`). With the default
+    /// `DabPCMReaderOptions.mode == .playbackWindow`, an attached prefetched
+    /// reader is limited to the producer's playback ring/history window; with
+    /// `.fullEntry`, the attached prefetched producer decodes ahead to EOF and
+    /// spools playback overflow to temporary disk so analysis can read the
+    /// whole entry without a second resolver/network/decode pass. Creating,
+    /// consuming, or cancelling the reader never changes playback state,
+    /// queue, rate, gain, or ring consumption. The caller owns the returned
+    /// reader; `TrackAnalyzer` consumes and cancels it during analysis.
     public func makePCMReader(
         for entry: AudioEntry,
         options: DabPCMReaderOptions = DabPCMReaderOptions()
     ) -> DabPCMReader {
         bus.makePCMReader(for: entry, options: options)
+    }
+
+    /// Preflights whether `entry` is a finite source with a known positive
+    /// duration without decoding its full audio.
+    ///
+    /// For an active/prefetched entry owned by this player's shared `DabMixer`,
+    /// the probe reuses that producer's already-opened metadata when available
+    /// without another resolver/source call; otherwise it delegates to
+    /// `DabPCMReader.probe` and performs a fresh `.prefetch` resolver/header/
+    /// container inspection (not cached with a later reader). Use this to skip
+    /// unknown-duration/live sources before requesting `.fullEntry` analysis.
+    /// Failures propagate as `DabPCMReaderError`.
+    public func probePCMEntry(_ entry: AudioEntry) async throws -> DabPCMSourceInfo {
+        try await bus.probePCMEntry(entry)
     }
 
     // MARK: - Session helpers
