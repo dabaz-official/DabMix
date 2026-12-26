@@ -78,12 +78,15 @@ Verified assertions in every run:
 ## Observed event timing and limits
 
 - `transitionBegan` and `currentEntryChanged` are emitted when the transition
-  schedule is installed on the main actor, which is the existing 0.15 s
-  scheduling lead before the audible fade start. The measured wall delta from
+  schedule is installed on the main actor, which is ahead of the audible fade
+  start by the current internal scheduling lead (about 0.15 s; not a public
+  timing guarantee and it may change, so hosts must not hard-code it). The
+  measured wall delta from
   `transitionBegan` to `transitionEnded` is therefore about 1.14 s for a 1.0 s
   fade (1.0 s duration + 0.15 s lead − tick/reconciliation slack), while the
   rendered audio fade itself is exactly 1.0 s. This is existing M1 event
-  timing behavior.
+  timing behavior; use `clock()`/progress for audible sync and
+  `transitionDiagnostics` for applied rate/restore observability.
 - This run covered the current default Bluetooth AirPods Pro route at 24 kHz.
   Built-in speakers (44.1 kHz), iOS devices, route switches during beat-match
   playback, and hardware underrun/overload stress remain separate validation

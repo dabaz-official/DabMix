@@ -6,8 +6,9 @@ for transitions between tracks on iOS and macOS.
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
 > analysis with a versioned local cache), Milestone 3 (AutoMix planning with
 > frame-scheduled player integration), Milestone 4A (beat-matched crossfade
-> with per-deck pitch-preserving rate), and optional PCM-reader analysis input
-> are implemented. EQ/filter sweeps and other smart DSP remain future work. See
+> with per-deck pitch-preserving rate), optional PCM-reader analysis input,
+> bounded-memory streaming analysis, and transition-rate diagnostics are
+> implemented. EQ/filter sweeps and other smart DSP remain future work. See
 > [`docs/interface.md`](docs/interface.md) for the public contract.
 
 ## Scope
@@ -18,12 +19,14 @@ DabMix owns:
 - crossfade transitions with a variable duration in whole seconds
   (1–12, default 6) and loudness-smooth curves
 - track analysis: tempo/beat grid, key, energy, cue points, confidence, and
-  local algorithm-versioned cache (host-supplied mono PCM input)
+  local algorithm-versioned cache (host-supplied mono PCM or `DabPCMReader`
+  chunk input processed by bounded-memory streaming accumulators)
 - deterministic AutoMix planning: beat-aligned equal-power crossfade
   start/duration from advisory analyses, explicit fallback to configured
   crossfade, and frame-scheduled plan application in `DabMixPlayer`
 - deterministic beat-matched crossfade planning and frame-scheduled incoming
-  deck rate application with layered AutoMix/configured fallback
+  deck rate application with layered AutoMix/configured fallback, plus
+  read-only `transitionDiagnostics` for applied rate/restore observability
 - optional decoded-PCM reader input from DabPlayer for host-invoked track
   analysis (active/prefetched attach or standalone decode), with cache and
   fallback behavior unchanged
@@ -75,5 +78,7 @@ DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh
   — architecture decision for beat-matched planning and per-deck rate application
 - [`docs/adr/0005-pcm-reader-analysis-input.md`](docs/adr/0005-pcm-reader-analysis-input.md)
   — architecture decision for optional PCM-reader analysis input
+- [`docs/adr/0006-bounded-streaming-analysis-and-diagnostics.md`](docs/adr/0006-bounded-streaming-analysis-and-diagnostics.md)
+  — architecture decision for bounded-memory streaming analysis and transition diagnostics
 - [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
   recorded hardware validation results and limits

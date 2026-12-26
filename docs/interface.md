@@ -3,10 +3,10 @@
 > **Status:** Milestone 1 (dual-deck crossfade), Milestone 2 (offline track
 > analysis), Milestone 3 (AutoMix planning and frame-scheduled player
 > integration), Milestone 4A (beat-matched crossfade with per-deck
-> pitch-preserving rate), and optional PCM-reader analysis input are
-> implemented against DabPlayer
-> `6740e5ce1a99c2c19cff12f2f57f7d2d998ce651`. EQ/filter sweeps and other smart
-> DSP (Milestone 4B) remain future work. The project contract in
+> pitch-preserving rate), optional PCM-reader analysis input, bounded-memory
+> streaming analysis, and transition-rate diagnostics are implemented against
+> DabPlayer `6740e5ce1a99c2c19cff12f2f57f7d2d998ce651`. EQ/filter sweeps and
+> other smart DSP (Milestone 4B) remain future work. The project contract in
 > [`AGENTS.md`](../AGENTS.md) is authoritative; this document describes the
 > public behavior and limits of the current implementation.
 
@@ -81,7 +81,7 @@ Events are delivered in order on the main actor.
 
 ```swift
 public enum DabMix {
-    public static let version = "0.5.0"
+    public static let version = "0.6.0"
 }
 
 public struct DabMixConfiguration: Sendable, Equatable {
@@ -140,6 +140,18 @@ public protocol DabMixPlayerDelegate: AnyObject {
     func dabMixPlayer(_ player: DabMixPlayer, didEmit event: DabMixPlayerEvent)
 }
 
+public struct DabMixTransitionDiagnostics: Sendable, Equatable {
+    public let fromEntryID: String
+    public let toEntryID: String
+    public let incomingPlaybackRate: Double?     // beat-match rate; nil on fallback
+    public let startBusFrame: Int64
+    public let endBusFrame: Int64
+    public let rateRestoreBusFrame: Int64?       // scheduled 1.0 step; nil on fallback
+    public let isActive: Bool
+    public let completed: Bool?                  // nil while active
+    public let restoredToUnity: Bool             // deck reset on finish/cancel
+}
+
 @MainActor
 public final class DabMixPlayer {
     public init(configuration: DabMixConfiguration = DabMixConfiguration())
@@ -153,6 +165,8 @@ public final class DabMixPlayer {
     public internal(set) var bufferedTime: TimeInterval? { get }
     public internal(set) var isSeekable: Bool { get }
     public var isCrossfading: Bool { get }
+    /// Read-only diagnostics for the active or most recently ended transition.
+    public internal(set) var transitionDiagnostics: DabMixTransitionDiagnostics?
 
     /// Master mixed-bus gain in 0...1; non-finite values become 1.
     public var volume: Float { get set }
@@ -194,6 +208,21 @@ path; any other entry falls back to `DabPCMReader.open` (independent standalone
 decode). Reading or cancelling a reader never changes playback state, queue,
 rate, gain, ring consumption, or events. See §7 and DabPlayer's interface for
 chunk/backpressure semantics.
+
+`transitionDiagnostics` is a read-only host observability snapshot, not a
+control surface: while a transition is active it reports the outgoing/incoming
+entries, the incoming deck playback rate the player applied (or `nil` for
+configured/AutoMix fallback), the shared-bus start/end frames, the frame where
+a `1.0` restore step was scheduled, `isActive == true`, `completed == nil`, and
+`restoredToUnity == false`; after completion or cancellation it reports
+`isActive == false`, `completed == true/false`, and `restoredToUnity == true`
+once the player has reset the incoming deck's scalar rate to `1.0` and cleared
+rate steps. It reflects scheduled/applied public deck state and the player's
+own reset, not a hardware measurement of rendered audio. It is set before
+`transitionBegan`/`transitionEnded` are emitted, remains the most recent ended
+transition until the next transition starts, and is cleared by `play`/`stop`
+session resets. Hosts may read it from delegate callbacks or polling without
+affecting playback.
 
 ## 4. Playback, preloading, and logical session
 
@@ -248,23 +277,40 @@ chunk/backpressure semantics.
   upcoming entry is preloaded ready. The normal fade starts at
   `duration - crossfadeSeconds` on the active entry timeline so it ends with
   the track.
-- DabMix schedules the deck start and envelopes ahead of the boundary with a
-  `0.15` second scheduling lead on the shared bus timeline. The tick task only
-  schedules envelopes and observes completion; gain is never changed by a
-  main-thread gain ramp.
+- DabMix installs the deck start and envelopes ahead of the boundary with an
+  internal scheduling lead on the shared bus timeline. The current value is
+  `0.15` seconds, but it is an internal scheduling parameter, not a public
+  constant, timing guarantee, or compatibility promise: it may change in any
+  release (including patch/minor) so schedules can be installed before render
+  reaches the desired frame. The audio fade start/end bus frames, duration, and
+  equal-power gains are the contractual behavior; the tick task never changes
+  gain by a ramp. Hosts must not hard-code `0.15` seconds. `transitionBegan`
+  and `currentEntryChanged` announce schedule installation and may precede the
+  audible fade start by up to the internal lead plus main-actor scheduling
+  slack; `transitionEnded` is reconciled on a tick after the fade's end bus
+  frame and may lag audible completion by tick/render-buffer latency. Use
+  `clock()`/progress and audio timeline positions for audible synchronization,
+  and treat transition events as ordered lifecycle/logical-state notifications
+  (logical current entry switches to the incoming entry when its schedule is
+  installed).
 - On transition start:
   - the outgoing and incoming envelopes are installed before the incoming deck
     starts;
   - the incoming deck starts at the computed bus frame;
+  - `transitionDiagnostics` records the applied rate/restore frames before
+    events are emitted;
   - `transitionBegan(fromEntryID:toEntryID:duration:)` is emitted with the
     effective fade duration, followed by
     `currentEntryChanged(entryID: toEntryID)`;
   - `state` follows the active incoming deck (normally
     `.playing(entryID: toEntryID)`).
 - On completion, the outgoing deck is stopped, both gain envelopes are cleared,
-  the active deck's scalar gain is restored to 1, and
+  the active deck's scalar gain is restored to 1, the incoming deck's scalar
+  playback rate is reset to `1.0` with any scheduled steps cleared,
+  `transitionDiagnostics` records the ended state, and
   `transitionEnded(fromEntryID:toEntryID:completed: true)` is emitted. The
-  freed deck becomes available for the next preload.
+  freed deck becomes available for the next preload. Cancellation follows the
+  same rate/envelope reset and sets `completed: false`.
 
 ### Degradation and fallback rules
 
@@ -316,7 +362,7 @@ not ground truth.
 
 ```swift
 public enum TrackAnalysisAlgorithm {
-    public static let version = "1"
+    public static let version = "2"
 }
 
 public enum PitchClass: Int, Codable, Sendable, Equatable, CaseIterable {
@@ -412,14 +458,30 @@ public actor TrackAnalyzer {
   finite and positive; samples must be non-empty and all finite. Violations
   throw `TrackAnalysisError` with the corresponding `Code`. Input is validated
   when analysis runs on a cache miss; a cache hit returns the cached result for
-  the content key without inspecting `audio`.
+  the content key without inspecting `audio` or consuming a reader.
+- **Bounded-memory streaming:** both `analyze(contentKey:audio:)` and
+  `analyze(contentKey:reader:)` feed the same incremental feature extractors
+  in blocks. The analyzer never retains the complete mono PCM buffer: working
+  memory is bounded to validation blocks, one 250 ms energy accumulator, a
+  10 ms onset ring plus autocorrelation/phase accumulators for the fixed
+  `80...180` BPM lag range, one 4096-sample key window, and at most 256 key
+  chroma vectors. `energy.samples` (about four per second) and
+  `tempo.beatTimes` (about one per beat) still scale with analyzed duration as
+  part of the returned and cached analysis. `AnalysisAudio` callers already
+  hold their input array; the reader path processes and discards each chunk as
+  it arrives, so its memory use does not grow with track length. There is no
+  built-in maximum duration, stream-length, or maximum-concurrent-analysis
+  policy in DabMix: hosts choose duration/liveness caps (for example DabMusic's
+  current 8-minute finite-entry cap), concurrency/deduplication, and
+  cancellation according to product policy.
 - **PCM reader input:** `analyze(contentKey:reader:)` consumes the reader as
   its single logical consumer and owns/cancels it for the call (cache hits,
   completion, and errors cancel the reader). Chunks must begin at entry media
   frame `0`, be strictly contiguous, use one positive finite sample rate,
   contain at least one frame, and have equal-length stereo channels; stereo
-  chunks are downmixed by averaging left and right, then accumulated to mono
-  at the chunk sample rate. Malformed, gapped, inconsistent, or partial input
+  chunks are downmixed by averaging left and right, then processed to mono
+  in order at the chunk sample rate. Malformed, gapped, inconsistent, or
+  partial input
   (for example a late-attached history window starting after frame `0`) throws
   `TrackAnalysisError(.invalidReaderAudio)` rather than caching partial
   analysis. `DabPCMReaderError` values (resolver/network/decode/backpressure/
@@ -437,12 +499,16 @@ public actor TrackAnalyzer {
   `beatTimes`, and confidence `0` indicate no periodic tempo was measurable.
   Tempo is advisory and constrained to that BPM range; octave ambiguity outside
   the search range is resolved only within the range.
-- **Key:** 4096-point Hann-windowed FFT chroma over 55...2000 Hz, using up to
-  256 evenly selected windows, correlated against Krumhansl major/minor
-  profiles. Confidence is the clamped correlation scaled by window coverage;
-  all-zero confidence means no tonal content was measured (default C major).
-  Only major/minor key estimation is provided; modulation/key-change tracking
-  is not.
+- **Key:** 4096-point Hann-windowed FFT chroma over 55...2000 Hz, correlated
+  against Krumhansl major/minor profiles. As the stream advances, candidate
+  windows every 2048 input frames are selected on a deterministic doubling
+  hop stride so at most 256 evenly distributed chroma frames are retained
+  (bounded memory independent of track length). Confidence is the clamped
+  correlation scaled by window coverage; all-zero confidence means no tonal
+  content was measured (default C major). Only major/minor key estimation is
+  provided; modulation/key-change tracking is not. Algorithm version `"2"`
+  introduces the streaming accumulators and stride-sampled key windows; cache
+  entries from version `"1"` are treated as misses and rebuilt.
 - **Energy:** whole-input RMS and peak amplitude plus non-overlapping 250 ms
   RMS windows (`EnergySample.time` is the window start). Energy confidence is
   `min(1, duration / 0.25)`.
@@ -464,7 +530,9 @@ public actor TrackAnalyzer {
 - **Concurrency and cancellation:** `TrackAnalyzer` is an actor for cache
   coordination; CPU analysis runs in a detached utility task and checks
   cooperative cancellation, throwing `CancellationError` when cancelled.
-  Analysis is never on the playback or audio render path.
+  Analysis is never on the playback or audio render path. The actor does not
+  impose a concurrency semaphore: callers can start multiple analyses
+  concurrently and should limit/deduplicate them at the host layer.
 - **Current integration boundary:** analysis accepts either host-supplied
   complete mono PCM (`AnalysisAudio`) or a `DabPCMReader` from DabPlayer
   (`DabMixPlayer.makePCMReader` / `DabPlayer` / `DabMixer` factories or
@@ -694,12 +762,11 @@ public struct AutoMixPlanner: Sendable {
   plans start on outgoing beats; 4A beat matching aligns beat pairs through
   the incoming rate and computed start while incoming always starts at frame
   0. Skipping incoming intro/offset selection remains future work.
-- **Automatic analysis invocation:** DabPlayer now provides optional
-  `DabPCMReader` PCM chunks, but DabMix never starts analysis automatically on
+- **Automatic analysis invocation:** DabPlayer provides optional `DabPCMReader`
+  PCM chunks, but DabMix never starts analysis automatically on
   `play`/preload/tick/render. The host opts in by creating a reader and calling
-  `TrackAnalyzer`; long-track/live-stream analysis currently accumulates
-  complete mono PCM (future streaming analyzer can change that without
-  changing the reader boundary).
+  `TrackAnalyzer`; analysis streams chunks into bounded feature accumulators
+  without retaining complete PCM.
 
 ## 11. Versioning
 
@@ -711,14 +778,15 @@ public struct AutoMixPlanner: Sendable {
   `DabMix.version` to `0.2.0`; Milestone 3 AutoMix planning and plan
   application moved it to `0.3.0`; Milestone 4A beat-matched transitions,
   per-deck rate application, and DabPlayer pin adoption moved it to `0.4.0`;
-  optional PCM-reader analysis input and DabPlayer pin adoption move it to
-  `0.5.0`.
+  optional PCM-reader analysis input and DabPlayer pin adoption moved it to
+  `0.5.0`; bounded-memory streaming analysis (algorithm version `"2"`) and
+  additive transition-rate diagnostics move it to `0.6.0`.
 - Update this document, `README.md`, and `docs/adr/` in the same change as any
   contract change.
 
 ## 12. Test coverage and known limits
 
-- **Current test coverage:** 67 offline tests pass locally; 1 gated macOS
+- **Current test coverage:** 70 offline tests pass locally; 1 gated macOS
   hardware validation test is skipped by default and passes with
   `DABMIX_MAC_REALTIME_VALIDATION=1` (see
   [`macos-realtime-validation.md`](macos-realtime-validation.md)).
@@ -733,7 +801,9 @@ public struct AutoMixPlanner: Sendable {
     (incoming rate + scheduled restore at end frame, rate reset on completion,
     actual incoming duration coverage failure falling back to AutoMix, fallback
     strategy staging, stale provenance fallback, and no rate application on
-    fallback) with frame-level fake decks and bus.
+    fallback) with frame-level fake decks and bus, plus active/ended/cancelled
+    `transitionDiagnostics` snapshots delivered from delegate callbacks and
+    cleared by session reset.
   - `ManualRenderingTests` drives `DabMixPlayer` through an AVAudioEngine
     offline manual-rendering bus (`DabMixBus` test implementation) and checks
     rendered PCM samples for equal-power crossfade per frame, exact overlap
@@ -749,9 +819,13 @@ public struct AutoMixPlanner: Sendable {
     resolver that fails once (including the single `.preloadFailed` event),
     a beat-aligned AutoMix plan applied to real rendered PCM, a beat-matched
     plan with per-deck WSOLA incoming rate, media-span-corrected equal-power
-    envelopes, rate restore, and natural end on real rendered PCM, and
-    `DabMixPlayer.makePCMReader` attached active/prefetched-entry analysis via
-    `TrackAnalyzer` without changing playback state.
+    envelopes, rate restore, ended diagnostics, and natural end on real rendered
+    PCM, and `DabMixPlayer.makePCMReader` attached active/prefetched-entry
+    analysis via `TrackAnalyzer` without changing playback state.
+  - `StreamingAnalysisTests` verifies arbitrary chunk boundaries produce the
+    same analysis as full-array input and a 9-minute incremental stream stays
+    within the bounded 256-frame key buffer while producing expected duration,
+    tempo, key, energy windows, and confidence.
   - `PCMReaderAnalysisTests` covers standalone `DabPCMReader` mono/stereo
     analysis equivalence, cache-hit reader cancellation without consuming,
     propagated `DabPCMReaderError`, chunk timeline/contiguity/sample-rate/
@@ -808,13 +882,17 @@ public struct AutoMixPlanner: Sendable {
   slow consumers; standalone readers decode independently and apply
   backpressure without engine/output; unknown-duration streams have
   `entryDuration == nil` and need end-of-stream or cancellation. Provider errors
-  propagate as `DabPCMReaderError`. Complete mono accumulation still scales
-  with track length; a future streaming analyzer can change that without
-  changing the reader boundary.
+  propagate as `DabPCMReaderError`. Reader input is consumed incrementally into
+  fixed-size feature accumulators; no complete PCM buffer is retained, so
+  working memory does not grow with track length (returned feature arrays still
+  scale with duration; see §7).
 - **Analysis algorithm limits:** tempo search is bounded to `80...180` BPM,
-  key detection is major/minor only, energy uses 250 ms windows, and there is no
+  key detection is major/minor only with a bounded streaming stride sample of
+  at most 256 chroma windows, energy uses 250 ms windows, and there is no
   structural/modulation segmentation. All features are advisory and carry
-  confidence.
+  confidence. No built-in maximum duration or concurrency cap is imposed;
+  hosts align their own caps/deduplication and cancellation policy with
+  product requirements.
 - **AutoMix planning and integration limits:** AutoMix planning itself only
   computes a beat-aligned equal-power start/duration or configured fallback;
   beat-matched tempo/phase planning is the separate Milestone 4A surface in
@@ -833,10 +911,14 @@ public struct AutoMixPlanner: Sendable {
   speakers (44.1 kHz), iOS devices, route changes during a beat-matched fade,
   and subjective WSOLA quality/overload stress remain manual follow-ups.
   `transitionBegan`/`currentEntryChanged` are emitted when the transition
-  schedule is installed (the existing 0.15 s scheduling lead before audible
-  fade start), while `transitionEnded` is reconciled on a tick; wall-clock
-  event delta for a 1.0 s fade is about 1.14 s even though the rendered fade is
-  exactly 1.0 s.
+  schedule is installed (currently about 0.15 s of internal scheduling lead
+  before audible fade start; the lead is not a public timing guarantee and may
+  change, so hosts must not hard-code it), while `transitionEnded` is
+  reconciled on a tick after the end bus frame; wall-clock event delta for a
+  1.0 s fade is about 1.14 s even though the rendered fade is exactly 1.0 s.
+  `DabMixPlayer.transitionDiagnostics` lets hosts observe the applied incoming
+  rate/restore schedule and the player's `1.0` reset at finish/cancel without
+  relying on event wall-clock timing.
 - **Milestone 4A beat-match limits:** the outgoing deck stays at rate `1.0`;
   only the incoming deck is time-stretched to `outgoingBPM / incomingBPM`
   within the configured adjustment window and restored to `1.0` at transition
@@ -1085,6 +1167,12 @@ public struct BeatMatchPlanner: Sendable {
 - Plans are consumed/cleared with the same lifecycle as AutoMix plans; no
   planning, analysis, locks, allocations, or actor hops enter the render
   callback or tick task.
+- `DabMixPlayer.transitionDiagnostics` exposes the beat-matched incoming rate,
+  start/end/restore bus frames, and post-finish/cancel `restoredToUnity` state
+  for hosts; fallback transitions report `incomingPlaybackRate == nil` and
+  `rateRestoreBusFrame == nil`. The snapshot is prepared before the
+  corresponding transition events are emitted and reflects scheduled/player
+  deck state, not a hardware audio measurement.
 - Duration semantics remain explicit: configured fallback keeps whole seconds
   `1...12`; accepted AutoMix/beat-matched plans may use continuous seconds in
   `1...12`.

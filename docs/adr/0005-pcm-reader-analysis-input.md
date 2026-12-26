@@ -79,10 +79,9 @@ decoding, streaming, network, and service logic.
 - Harder: callers must provide enough attached queue buffering or consume
   concurrently; late-attached readers may start mid-track and are rejected by
   the analyzer as partial. Reader errors are surfaced as DabPlayer reader
-  errors, not remapped into `TrackAnalysisError`. Accumulating chunks still
-  scales with track length (the current analysis engine expects a complete
-  mono buffer); a future streaming/chunk analyzer can replace accumulation
-  while preserving this reader boundary.
+  errors, not remapped into `TrackAnalysisError`. Chunk accumulation originally
+  scaled with track length; ADR 0006 replaces accumulation with bounded-memory
+  streaming accumulators while preserving this reader boundary.
 - Tests must cover standalone local decode, mono/stereo equivalence, cache-hit
   reader cancellation, provider error propagation, malformed chunk sequences,
   cancellation, and `DabMixPlayer.makePCMReader` attached active/prefetched
@@ -90,9 +89,9 @@ decoding, streaming, network, and service logic.
 
 ## Revisit if
 
-- Long-track/live-stream analysis memory needs require a true streaming
-  analyzer (per-chunk onset/chroma/energy accumulators) instead of accumulating
-  `AnalysisAudio`.
+- Long-track/live-stream analysis memory needs were addressed by ADR 0006's
+  bounded-memory streaming analyzer; revisit if hosts need built-in duration
+  caps or a different incremental key estimator.
 - Hosts need to attach to a reader after history eviction with full-track
   analysis, or need an explicit partial-analysis result with an offset/limit
   contract.

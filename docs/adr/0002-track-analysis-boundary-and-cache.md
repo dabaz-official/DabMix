@@ -19,6 +19,10 @@ forbids.
 
 ## Decision
 
+Amended in part by ADR 0005 (optional `DabPCMReader` input) and ADR 0006
+(bounded-memory streaming accumulators and algorithm version `"2"`); the
+deterministic features, confidence, cache, and boundary rules below remain.
+
 - **Input boundary:** `TrackAnalyzer` accepts `AnalysisAudio` — host-supplied
   mono normalized PCM plus sample rate — and a caller-defined `contentKey`.
   The host (or a future public DabPlayer PCM provider) owns decoding,

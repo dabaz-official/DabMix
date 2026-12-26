@@ -618,6 +618,17 @@ extension DabMixPlayer {
         duration = toDeck.duration
         bufferedTime = toDeck.bufferedTime
         isSeekable = toDeck.isSeekable
+        transitionDiagnostics = DabMixTransitionDiagnostics(
+            fromEntryID: fromEntry.id,
+            toEntryID: toEntry.id,
+            incomingPlaybackRate: incomingPlaybackRate,
+            startBusFrame: startBusFrame,
+            endBusFrame: endBusFrame,
+            rateRestoreBusFrame: incomingPlaybackRate == nil ? nil : endBusFrame,
+            isActive: true,
+            completed: nil,
+            restoredToUnity: false
+        )
 
         emit(.transitionBegan(
             fromEntryID: fromEntry.id,
@@ -645,6 +656,19 @@ extension DabMixPlayer {
             outgoing.gain = 1
             outgoing.playbackRate = 1
         }
+        transitionDiagnostics = DabMixTransitionDiagnostics(
+            fromEntryID: transition.fromEntryID,
+            toEntryID: transition.toEntryID,
+            incomingPlaybackRate: transition.incomingPlaybackRate,
+            startBusFrame: transition.startBusFrame,
+            endBusFrame: transition.endBusFrame,
+            rateRestoreBusFrame: transition.incomingPlaybackRate == nil
+                ? nil
+                : transition.endBusFrame,
+            isActive: false,
+            completed: completed,
+            restoredToUnity: true
+        )
         emit(.transitionEnded(
             fromEntryID: transition.fromEntryID,
             toEntryID: transition.toEntryID,

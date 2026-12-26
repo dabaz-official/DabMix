@@ -695,7 +695,7 @@ final class DabMixPlayerTests: XCTestCase {
             confidence: 1,
             fallbackReason: nil,
             outgoingAlgorithmVersion: "0",
-            incomingAlgorithmVersion: "1"
+            incomingAlgorithmVersion: TrackAnalysisAlgorithm.version
         )
         staleContext.player.replaceUpcoming(
             [makeEntry("b")],
@@ -738,6 +738,18 @@ final class DabMixPlayerTests: XCTestCase {
         let context = makePlayer()
         let deckA = context.bus.decks[0]
         let deckB = context.bus.decks[1]
+        var beganDiagnostics: DabMixTransitionDiagnostics?
+        var endedDiagnostics: DabMixTransitionDiagnostics?
+        context.delegate.onEvent = { player, event in
+            switch event {
+            case .transitionBegan:
+                beganDiagnostics = player.transitionDiagnostics
+            case .transitionEnded:
+                endedDiagnostics = player.transitionDiagnostics
+            default:
+                break
+            }
+        }
         startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
         let plan = makeBeatMatchPlan(
             outgoingDuration: 30,
@@ -778,6 +790,16 @@ final class DabMixPlayerTests: XCTestCase {
             toEntryID: "b",
             duration: 6
         )))
+        XCTAssertEqual(beganDiagnostics?.fromEntryID, "a")
+        XCTAssertEqual(beganDiagnostics?.toEntryID, "b")
+        XCTAssertEqual(beganDiagnostics?.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(beganDiagnostics?.startBusFrame, 24_000)
+        XCTAssertEqual(beganDiagnostics?.endBusFrame, 30_000)
+        XCTAssertEqual(beganDiagnostics?.rateRestoreBusFrame, 30_000)
+        XCTAssertEqual(beganDiagnostics?.isActive, true)
+        XCTAssertNil(beganDiagnostics?.completed)
+        XCTAssertEqual(beganDiagnostics?.restoredToUnity, false)
+        XCTAssertEqual(context.player.transitionDiagnostics, beganDiagnostics)
         XCTAssertNil(context.player.stagedBeatMatchPlan)
 
         context.bus.renderedFrames = 30_000
@@ -792,6 +814,56 @@ final class DabMixPlayerTests: XCTestCase {
             toEntryID: "b",
             completed: true
         )))
+        XCTAssertEqual(endedDiagnostics?.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(endedDiagnostics?.rateRestoreBusFrame, 30_000)
+        XCTAssertEqual(endedDiagnostics?.isActive, false)
+        XCTAssertEqual(endedDiagnostics?.completed, true)
+        XCTAssertEqual(endedDiagnostics?.restoredToUnity, true)
+        XCTAssertEqual(context.player.transitionDiagnostics, endedDiagnostics)
+    }
+
+    func testTransitionDiagnosticsForAutoMixCancellationAndSessionReset() {
+        let context = makePlayer(crossfadeSeconds: 6)
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        startPlaying(makeEntry("a"), on: deckA, player: context.player, duration: 30)
+        let plan = makeAutoMixPlan(
+            outgoingDuration: 30,
+            beatTimes: [24],
+            configuredSeconds: 6
+        )
+        XCTAssertEqual(plan.strategy, .beatAlignedCrossfade)
+        context.player.replaceUpcoming([makeEntry("b")], autoMixPlan: plan)
+        deckB.completeReady(duration: 20)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        context.player.tick()
+        let active = context.player.transitionDiagnostics
+        XCTAssertEqual(active?.fromEntryID, "a")
+        XCTAssertEqual(active?.toEntryID, "b")
+        XCTAssertNil(active?.incomingPlaybackRate)
+        XCTAssertEqual(active?.startBusFrame, 24_000)
+        XCTAssertEqual(active?.endBusFrame, 30_000)
+        XCTAssertNil(active?.rateRestoreBusFrame)
+        XCTAssertEqual(active?.isActive, true)
+        XCTAssertNil(active?.completed)
+        XCTAssertEqual(active?.restoredToUnity, false)
+
+        context.player.seek(to: 5)
+        let cancelled = context.player.transitionDiagnostics
+        XCTAssertEqual(cancelled?.fromEntryID, "a")
+        XCTAssertEqual(cancelled?.toEntryID, "b")
+        XCTAssertNil(cancelled?.incomingPlaybackRate)
+        XCTAssertNil(cancelled?.rateRestoreBusFrame)
+        XCTAssertEqual(cancelled?.isActive, false)
+        XCTAssertEqual(cancelled?.completed, false)
+        XCTAssertEqual(cancelled?.restoredToUnity, true)
+        XCTAssertEqual(deckB.playbackRate, 1)
+        XCTAssertTrue(deckB.playbackRateSteps.isEmpty)
+
+        context.player.play(makeEntry("c"))
+        XCTAssertNil(context.player.transitionDiagnostics)
     }
 
     func testBeatMatchPlanCoverageFailureUsesLayeredAutoMixFallback() {
@@ -869,7 +941,7 @@ final class DabMixPlayerTests: XCTestCase {
             confidence: 1,
             fallbackReason: nil,
             outgoingAlgorithmVersion: "0",
-            incomingAlgorithmVersion: "1"
+            incomingAlgorithmVersion: TrackAnalysisAlgorithm.version
         )
         let stalePlan = BeatMatchPlan(
             strategy: .beatMatchedCrossfade,

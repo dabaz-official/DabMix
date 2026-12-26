@@ -639,6 +639,16 @@ final class RealMixerManualRenderingTests: XCTestCase {
             toEntryID: "b",
             completed: true
         )), 1)
+        let diagnostics = context.player.transitionDiagnostics
+        XCTAssertEqual(diagnostics?.fromEntryID, "a")
+        XCTAssertEqual(diagnostics?.toEntryID, "b")
+        XCTAssertEqual(diagnostics?.incomingPlaybackRate ?? -1, 1.05, accuracy: 1e-12)
+        XCTAssertEqual(diagnostics?.startBusFrame, 4_000)
+        XCTAssertEqual(diagnostics?.endBusFrame, 12_000)
+        XCTAssertEqual(diagnostics?.rateRestoreBusFrame, 12_000)
+        XCTAssertEqual(diagnostics?.isActive, false)
+        XCTAssertEqual(diagnostics?.completed, true)
+        XCTAssertEqual(diagnostics?.restoredToUnity, true)
         XCTAssertNil(context.player.transition)
         let stopped = await waitUntil {
             context.player.state == .stopped

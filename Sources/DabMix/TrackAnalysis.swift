@@ -5,7 +5,7 @@ public enum TrackAnalysisAlgorithm {
     /// Algorithm version recorded in every ``TrackAnalysis`` and included in
     /// analysis cache keys. Bump when feature extraction semantics change so
     /// stale cached results are not reused.
-    public static let version = "1"
+    public static let version = "2"
 }
 
 /// Semitone pitch class, with `c == 0`.

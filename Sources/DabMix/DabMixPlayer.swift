@@ -17,18 +17,61 @@ public enum DabMixPlayerEvent: Sendable, Equatable {
     /// continued. Current playback is unaffected; at the active entry's end
     /// DabMix may still attempt a fresh start on the free deck.
     case preloadFailed(entryID: String, error: PlayerError)
-    /// A crossfade started; the logical current entry is now the incoming one.
+    /// A crossfade schedule was installed and its logical current entry is now
+    /// the incoming one. Events are emitted when the schedule is installed;
+    /// emission can precede the audible fade start by an internal scheduling
+    /// lead (currently about 0.15 s, not a fixed public timing guarantee).
+    /// Synchronize audible timing with `clock()`/progress, not event wall time.
     case transitionBegan(
         fromEntryID: String,
         toEntryID: String,
         duration: TimeInterval
     )
-    /// A crossfade ended. `completed` is true when the fade ran its full course.
+    /// A crossfade ended or was cancelled. `completed` is true when the fade
+    /// ran its full course. Reconciled on a player tick after the fade's end
+    /// bus frame, so event wall time also includes tick/render-buffer slack.
     case transitionEnded(
         fromEntryID: String,
         toEntryID: String,
         completed: Bool
     )
+}
+
+/// Read-only diagnostic snapshot of a transition's scheduled deck-rate
+/// application and restore.
+///
+/// This value reflects what ``DabMixPlayer`` scheduled on the shared mixer's
+/// decks (the incoming deck's scalar playback rate and bus-frame restore step)
+/// and its own lifecycle reset to `1.0`; it is not a hardware audio
+/// measurement. ``DabMixPlayer/transitionDiagnostics`` exposes the active
+/// transition while one is running, then the most recently ended transition
+/// until a new transition starts or a session reset (`play`/`stop`).
+public struct DabMixTransitionDiagnostics: Sendable, Equatable {
+    /// Outgoing entry that was fading out.
+    public let fromEntryID: String
+    /// Incoming entry that was scheduled to fade in.
+    public let toEntryID: String
+    /// Incoming deck playback rate applied by a beat-matched plan (including
+    /// `1.0` when tempos already match); `nil` when no beat-match plan was
+    /// applied and the configured/AutoMix fallback ran.
+    public let incomingPlaybackRate: Double?
+    /// Shared-bus frame at which the incoming deck (and its rate) starts.
+    public let startBusFrame: Int64
+    /// Shared-bus frame at which the fade ends.
+    public let endBusFrame: Int64
+    /// Shared-bus frame at which a restore to `1.0` was scheduled; `nil` when
+    /// no beat-match rate was applied. For beat-matched transitions this
+    /// equals ``endBusFrame``.
+    public let rateRestoreBusFrame: Int64?
+    /// Whether the transition schedule is currently active.
+    public let isActive: Bool
+    /// Completion once ended: `true` for a full fade, `false` for a
+    /// cancellation; `nil` while active.
+    public let completed: Bool?
+    /// Whether the player has finished or cancelled the transition and reset
+    /// the incoming deck's scalar playback rate to `1.0` (clearing scheduled
+    /// rate steps). `false` while active.
+    public let restoredToUnity: Bool
 }
 
 /// Receives ``DabMixPlayerEvent`` values in order on the main actor.
@@ -67,6 +110,13 @@ public final class DabMixPlayer {
     /// Whether a crossfade transition is currently active.
     public var isCrossfading: Bool { transition != nil }
 
+    /// Read-only diagnostics for the active transition, or the most recently
+    /// ended transition until a session reset (`play`/`stop`). Reflects the
+    /// incoming deck rate and restore frame scheduled by this player, and
+    /// whether the player reset the deck to `1.0` on transition finish or
+    /// cancellation; it is not a hardware audio measurement.
+    public internal(set) var transitionDiagnostics: DabMixTransitionDiagnostics?
+
     /// Player-level master gain in `0...1` applied on the shared mix bus.
     /// Out-of-range values are clamped; non-finite input becomes `1`.
     public var volume: Float {
@@ -88,6 +138,10 @@ public final class DabMixPlayer {
     /// Scheduling lead before the fade boundary so deck starts and gain
     /// envelopes land on the shared output timeline before the render reaches
     /// them. Gain itself is evaluated per frame by DabPlayer, not by the timer.
+    /// This is an internal scheduling parameter (currently `0.15` s), not a
+    /// public timing contract: it may change without a major version, and
+    /// hosts must not hard-code it or treat event emission as the audible fade
+    /// start.
     static let crossfadeScheduleLeadSeconds: TimeInterval = 0.15
 
     let bus: any DabMixBus
@@ -336,6 +390,7 @@ public final class DabMixPlayer {
     func resetSession(clearUpcoming: Bool) {
         activeDeckIndex = nil
         transition = nil
+        transitionDiagnostics = nil
         preload = nil
         announcedEntryID = nil
         if clearUpcoming {

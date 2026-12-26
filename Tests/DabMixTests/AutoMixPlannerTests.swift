@@ -68,7 +68,7 @@ final class AutoMixPlannerTests: XCTestCase {
         XCTAssertNil(missingOutgoing.duration)
         XCTAssertEqual(missingOutgoing.confidence, 0)
         XCTAssertNil(missingOutgoing.outgoingAlgorithmVersion)
-        XCTAssertEqual(missingOutgoing.incomingAlgorithmVersion, "1")
+        XCTAssertEqual(missingOutgoing.incomingAlgorithmVersion, TrackAnalysisAlgorithm.version)
 
         let missingIncoming = planner.plan(makeInput(outgoing: base, incoming: nil))
         XCTAssertEqual(missingIncoming.fallbackReason, .missingIncomingAnalysis)
@@ -78,7 +78,7 @@ final class AutoMixPlannerTests: XCTestCase {
             planner.plan(makeInput(outgoing: staleOutgoing, incoming: incoming)).fallbackReason,
             .staleAnalysisVersion
         )
-        let staleIncoming = makeAnalysis(version: "2")
+        let staleIncoming = makeAnalysis(version: "1")
         XCTAssertEqual(
             planner.plan(makeInput(outgoing: base, incoming: staleIncoming)).fallbackReason,
             .staleAnalysisVersion
@@ -308,8 +308,8 @@ final class AutoMixPlannerTests: XCTestCase {
         XCTAssertEqual(exact.startTime, 24)
         XCTAssertEqual(exact.duration, 6)
         XCTAssertEqual(exact.crossfadeSeconds, 6)
-        XCTAssertEqual(exact.outgoingAlgorithmVersion, "1")
-        XCTAssertEqual(exact.incomingAlgorithmVersion, "1")
+        XCTAssertEqual(exact.outgoingAlgorithmVersion, TrackAnalysisAlgorithm.version)
+        XCTAssertEqual(exact.incomingAlgorithmVersion, TrackAnalysisAlgorithm.version)
 
         let nearest = planner.plan(makeInput(
             outgoing: makeAnalysis(beatTimes: [23.5, 24.25]),
@@ -414,8 +414,8 @@ final class AutoMixPlannerTests: XCTestCase {
         XCTAssertEqual(first, second)
         XCTAssertEqual(first.strategy, .beatAlignedCrossfade)
         XCTAssertEqual(first.confidence, 0.65, accuracy: 1e-12)
-        XCTAssertEqual(first.outgoingAlgorithmVersion, "1")
-        XCTAssertEqual(first.incomingAlgorithmVersion, "1")
+        XCTAssertEqual(first.outgoingAlgorithmVersion, TrackAnalysisAlgorithm.version)
+        XCTAssertEqual(first.incomingAlgorithmVersion, TrackAnalysisAlgorithm.version)
 
         let fallbackPlanner = AutoMixPlanner(configuration: AutoMixConfiguration(
             minimumTempoConfidence: 0.95
@@ -424,7 +424,7 @@ final class AutoMixPlannerTests: XCTestCase {
         XCTAssertEqual(fallback.strategy, .configuredCrossfade)
         XCTAssertEqual(fallback.fallbackReason, .lowTempoConfidence)
         XCTAssertEqual(fallback.confidence, 0)
-        XCTAssertEqual(fallback.outgoingAlgorithmVersion, "1")
-        XCTAssertEqual(fallback.incomingAlgorithmVersion, "1")
+        XCTAssertEqual(fallback.outgoingAlgorithmVersion, TrackAnalysisAlgorithm.version)
+        XCTAssertEqual(fallback.incomingAlgorithmVersion, TrackAnalysisAlgorithm.version)
     }
 }

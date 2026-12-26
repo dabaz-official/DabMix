@@ -38,8 +38,10 @@ breakpoints; v1.3 added public offline manual rendering
   by DabPlayer's lock-free render callback; DabMix never sets scalar gain from a
   timer or runs code on the audio render path.
 - Frame scheduling is based on the shared mixed-bus frame count. The fade starts
-  `crossfadeSeconds` before a known seekable entry's end, with a `0.15` second
-  lead to install the envelope and schedule the incoming deck's
+  `crossfadeSeconds` before a known seekable entry's end, with an internal
+  scheduling lead (currently `0.15` seconds at the time of writing; not a
+  public timing guarantee and it may change) to install the envelope and
+  schedule the incoming deck's
   `start(atBusFrame:)`. A late preload starts immediately and shortens the fade
   to the remaining tail; an incoming entry shorter than the fade clamps the
   fade to that entry's duration.

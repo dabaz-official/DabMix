@@ -330,8 +330,8 @@ final class BeatMatchPlannerTests: XCTestCase {
         XCTAssertEqual(first.fallbackPlan.startTime, 24)
         XCTAssertEqual(first.fallbackPlan.duration ?? -1, 6.0, accuracy: 1e-12)
         XCTAssertEqual(first.fallbackPlan.confidence, 0.65, accuracy: 1e-12)
-        XCTAssertEqual(first.fallbackPlan.outgoingAlgorithmVersion, "1")
-        XCTAssertEqual(first.fallbackPlan.incomingAlgorithmVersion, "1")
+        XCTAssertEqual(first.fallbackPlan.outgoingAlgorithmVersion, TrackAnalysisAlgorithm.version)
+        XCTAssertEqual(first.fallbackPlan.incomingAlgorithmVersion, TrackAnalysisAlgorithm.version)
 
         // Priority: invalid tempo beats unsupported incoming duration.
         let invalidTempo = makeAnalysis(key: "out", bpm: 0)
