@@ -13,7 +13,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/dabaz-official/DabPlayer.git",
-            revision: "e80539dc614eda9fe7501dbd458ebef561b93f6d"
+            revision: "f6e7ab333f5556bc02625ed426a5bd5608790d05"
         )
     ],
     targets: [
