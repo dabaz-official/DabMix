@@ -316,6 +316,7 @@ public final class DabMixPlayer {
         deck.setGainEnvelope(nil)
         startTickLoop()
         deck.play(entry, from: max(0, time))
+        updateTickLoop()
     }
 
     /// Replaces the single entry staged behind the active one. Pass an empty
@@ -427,7 +428,10 @@ public final class DabMixPlayer {
 
     /// Pauses the active deck and any outgoing deck fading beneath it.
     /// Gain envelopes are retained. Any pre-scheduled gapless preload is
-    /// cancelled and re-preloaded when playback resumes.
+    /// cancelled and re-preloaded when playback resumes. The scheduling tick
+    /// loop is cancelled once the player is paused with no active transition or
+    /// post-transition rate recovery; in-flight timed work keeps ticking until
+    /// it settles, then stops if still paused.
     public func pause() {
         guard let activeIndex = activeDeckIndex else { return }
         if preload?.scheduledStartBusFrame != nil {
@@ -437,15 +441,18 @@ public final class DabMixPlayer {
             decks[transition.outgoingDeckIndex].pause()
         }
         decks[activeIndex].pause()
+        updateTickLoop()
     }
 
-    /// Resumes the active deck and any outgoing deck fading beneath it.
+    /// Resumes the active deck and any outgoing deck fading beneath it and
+    /// restarts the scheduling tick loop.
     public func resume() {
         guard let activeIndex = activeDeckIndex else { return }
         if let transition {
             decks[transition.outgoingDeckIndex].resume()
         }
         decks[activeIndex].resume()
+        updateTickLoop()
     }
 
     /// Stops both decks and resets logical state/progress. When `clearQueue`
@@ -455,8 +462,8 @@ public final class DabMixPlayer {
         let hadCurrent = currentEntry != nil || activeDeckIndex != nil
         let wasStopped = state == .stopped
         resetSession(clearUpcoming: clearQueue)
-        stopTickLoop()
         state = .stopped
+        updateTickLoop()
         if !wasStopped || hadCurrent {
             emit(.stateChanged(.stopped))
         }
@@ -483,6 +490,7 @@ public final class DabMixPlayer {
         }
         deck.clearFilterPoints()
         deck.seek(to: time)
+        updateTickLoop()
     }
 
     /// The active deck's audio-clock timeline, or `nil` when no deck is active.
@@ -531,6 +539,7 @@ public final class DabMixPlayer {
     // MARK: - Session helpers
 
     func resetSession(clearUpcoming: Bool) {
+        stopTickLoop()
         activeDeckIndex = nil
         transition = nil
         rateRecovery = nil

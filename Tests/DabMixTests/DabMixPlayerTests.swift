@@ -305,6 +305,20 @@ final class DabMixPlayerTests: XCTestCase {
         return (player, bus, delegate)
     }
 
+    private func makeLivePlayer(
+        crossfadeSeconds: Int = DabMixConfiguration.defaultCrossfadeSeconds
+    ) -> (player: DabMixPlayer, bus: FakeBus, delegate: RecordingDelegate) {
+        let bus = FakeBus(sampleRate: sampleRate)
+        let player = DabMixPlayer(
+            configuration: DabMixConfiguration(crossfadeSeconds: crossfadeSeconds),
+            manualTicking: false,
+            bus: bus
+        )
+        let delegate = RecordingDelegate()
+        player.delegate = delegate
+        return (player, bus, delegate)
+    }
+
     private func startPlaying(
         _ entry: AudioEntry,
         on deck: FakeDeck,
@@ -1642,6 +1656,187 @@ final class DabMixPlayerTests: XCTestCase {
         context.player.tick()
         XCTAssertEqual(deckA.preparedEntries.map(\.id), ["c"])
         XCTAssertEqual(deckA.state, .loading(entryID: "c"))
+    }
+
+    // MARK: - Tick loop lifecycle
+
+    func testTickLoopStartsOnPlayStopsWhenQuiescentPausedAndRestartsOnResume() {
+        let context = makeLivePlayer()
+        let deckA = context.bus.decks[0]
+        let player = context.player
+        XCTAssertFalse(player.isTickLoopRunning)
+
+        player.play(makeEntry("a"))
+        XCTAssertTrue(player.isTickLoopRunning)
+
+        deckA.completeStartup(duration: 30)
+        XCTAssertEqual(player.state, .playing(entryID: "a"))
+        XCTAssertTrue(player.isTickLoopRunning)
+
+        player.pause()
+        XCTAssertEqual(player.state, .paused(entryID: "a"))
+        XCTAssertFalse(player.isTickLoopRunning)
+
+        player.resume()
+        XCTAssertEqual(player.state, .playing(entryID: "a"))
+        XCTAssertTrue(player.isTickLoopRunning)
+
+        player.stop()
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertFalse(player.isTickLoopRunning)
+    }
+
+    func testTickLoopStopsAtNaturalEndWithNoUpcoming() {
+        let context = makeLivePlayer()
+        let deckA = context.bus.decks[0]
+        let player = context.player
+        player.play(makeEntry("a"))
+        deckA.completeStartup(duration: 30)
+        XCTAssertTrue(player.isTickLoopRunning)
+
+        deckA.finishTrack()
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertFalse(player.isTickLoopRunning)
+    }
+
+    func testPauseDuringCrossfadeReconcilesEndThenStopsTickLoop() {
+        let context = makeLivePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let player = context.player
+        startCrossfade(context, from: deckA, onB: deckB)
+        XCTAssertNotNil(player.transition)
+        XCTAssertTrue(player.isTickLoopRunning)
+
+        player.pause()
+        XCTAssertEqual(player.state, .paused(entryID: "b"))
+        XCTAssertNotNil(player.transition)
+        XCTAssertTrue(player.isTickLoopRunning)
+
+        guard let endFrame = player.transition?.endBusFrame else {
+            XCTFail("Expected active transition")
+            return
+        }
+        context.bus.renderedFrames = endFrame
+        player.tick()
+
+        XCTAssertNil(player.transition)
+        XCTAssertTrue(context.delegate.events.contains(.transitionEnded(
+            fromEntryID: "a",
+            toEntryID: "b",
+            completed: true
+        )))
+        XCTAssertEqual(player.state, .paused(entryID: "b"))
+        XCTAssertFalse(player.isTickLoopRunning)
+    }
+
+    func testPauseDuringRateRecoverySettlesThenStopsTickLoop() {
+        let context = makeLivePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let player = context.player
+        startPlaying(makeEntry("a"), on: deckA, player: player, duration: 30)
+        let beatPlan = makeRecoveryBeatMatchPlan(recoveryDuration: 2)
+        player.replaceUpcoming([makeEntry("b")], beatMatchPlan: beatPlan)
+        deckB.completeReady(duration: 20)
+
+        context.bus.renderedFrames = 23_850
+        deckA.advance(to: 23_850)
+        player.tick()
+        context.bus.renderedFrames = 30_000
+        deckB.advance(to: 6_000)
+        player.tick()
+        XCTAssertNil(player.transition)
+        XCTAssertNotNil(player.rateRecovery)
+        XCTAssertEqual(player.transitionDiagnostics?.restoredToUnity, false)
+
+        player.pause()
+        XCTAssertEqual(player.state, .paused(entryID: "b"))
+        XCTAssertTrue(player.isTickLoopRunning)
+
+        context.bus.renderedFrames = 32_000
+        deckB.advance(to: 8_000)
+        player.tick()
+        XCTAssertNil(player.rateRecovery)
+        XCTAssertEqual(deckB.playbackRate, 1)
+        XCTAssertEqual(player.transitionDiagnostics?.restoredToUnity, true)
+        XCTAssertEqual(player.state, .paused(entryID: "b"))
+        XCTAssertFalse(player.isTickLoopRunning)
+    }
+
+    func testPausedReplaceUpcomingSchedulesCrossfadeAfterResume() {
+        let context = makeLivePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let player = context.player
+        player.play(makeEntry("a"))
+        deckA.completeStartup(duration: 30)
+        player.pause()
+        XCTAssertFalse(player.isTickLoopRunning)
+
+        player.replaceUpcoming([makeEntry("b")])
+        XCTAssertEqual(deckB.state, .loading(entryID: "b"))
+        deckB.completeReady(duration: 20)
+        XCTAssertEqual(deckB.state, .ready(entryID: "b"))
+        XCTAssertFalse(player.isTickLoopRunning)
+
+        player.resume()
+        XCTAssertTrue(player.isTickLoopRunning)
+        let startFrame = Int64((30 - Double(player.crossfadeSeconds)) * sampleRate)
+        let lead = Int64((DabMixPlayer.crossfadeScheduleLeadSeconds * sampleRate).rounded(.up))
+        let triggerFrame = startFrame - lead
+        context.bus.renderedFrames = triggerFrame
+        deckA.advance(to: triggerFrame)
+        player.tick()
+
+        XCTAssertNotNil(player.transition)
+        XCTAssertEqual(player.currentEntry?.id, "b")
+        XCTAssertEqual(deckB.startBusFrames, [Int64(startFrame)])
+        player.stop()
+    }
+
+    func testPausedReplaceUpcomingSchedulesGaplessHandoffAfterResume() {
+        let context = makeLivePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        let player = context.player
+        player.play(makeEntry("a"))
+        deckA.completeStartup(duration: 4)
+        player.pause()
+        XCTAssertFalse(player.isTickLoopRunning)
+
+        player.replaceUpcoming([makeEntry("b")])
+        deckB.completeReady(duration: 20)
+        XCTAssertFalse(player.isTickLoopRunning)
+
+        player.resume()
+        XCTAssertTrue(player.isTickLoopRunning)
+        context.bus.renderedFrames = 3_500
+        deckA.advance(to: 3_500)
+        player.tick()
+
+        XCTAssertNil(player.transition)
+        XCTAssertEqual(deckB.startBusFrames, [4_000])
+        XCTAssertEqual(deckB.gainEnvelope?.points, [DeckGainPoint(frame: 0, gain: 1)])
+        player.stop()
+    }
+
+    func testManualTickingNeverCreatesLiveTask() {
+        let context = makePlayer()
+        let deckA = context.bus.decks[0]
+        let deckB = context.bus.decks[1]
+        XCTAssertFalse(context.player.isTickLoopRunning)
+
+        startCrossfade(context, from: deckA, onB: deckB)
+        XCTAssertNotNil(context.player.transition)
+        XCTAssertFalse(context.player.isTickLoopRunning)
+
+        context.player.pause()
+        XCTAssertFalse(context.player.isTickLoopRunning)
+        context.player.resume()
+        XCTAssertFalse(context.player.isTickLoopRunning)
+        context.player.stop()
+        XCTAssertFalse(context.player.isTickLoopRunning)
     }
 
     func testProbePCMEntryForwardsThroughBusWithoutChangingPlayback() async throws {

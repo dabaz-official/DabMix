@@ -66,9 +66,11 @@ extension DabMixPlayer {
         case .loading(let entryID):
             state = .loading(entryID: entryID)
             emit(.stateChanged(state))
+            updateTickLoop()
         case .buffering(let entryID):
             state = .buffering(entryID: entryID)
             emit(.stateChanged(state))
+            updateTickLoop()
         case .playing(let entryID):
             if announcedEntryID != entryID {
                 announcedEntryID = entryID
@@ -78,12 +80,15 @@ extension DabMixPlayer {
             state = .playing(entryID: entryID)
             emit(.stateChanged(state))
             startPreloadIfNeeded()
+            updateTickLoop()
         case .paused(let entryID):
             state = .paused(entryID: entryID)
             emit(.stateChanged(state))
+            updateTickLoop()
         case .stopped:
             state = .stopped
             emit(.stateChanged(state))
+            updateTickLoop()
         case .ended:
             // The explicit `.ended` deck event follows and runs handoff/end.
             break
@@ -96,7 +101,7 @@ extension DabMixPlayer {
             if preload?.scheduledStartBusFrame != nil {
                 clearPreload()
             }
-            stopTickLoop()
+            updateTickLoop()
             emit(.stateChanged(state))
         }
     }
@@ -115,7 +120,6 @@ extension DabMixPlayer {
             return
         }
 
-        stopTickLoop()
         stagedAutoMixPlan = nil
         stagedBeatMatchPlan = nil
         stagedFilterSweepPlan = nil
@@ -128,6 +132,7 @@ extension DabMixPlayer {
         bufferedTime = nil
         isSeekable = false
         state = .stopped
+        updateTickLoop()
         emit(.queueEnded)
         emit(.stateChanged(.stopped))
         emit(.currentEntryChanged(entryID: nil))
@@ -176,6 +181,7 @@ extension DabMixPlayer {
             newDeck.start(atBusFrame: bus.renderedFrames)
         }
         deferPreloadUntilTick = false
+        updateTickLoop()
         return true
     }
 
@@ -204,6 +210,7 @@ extension DabMixPlayer {
         deck.clearFilterPoints()
         deck.play(entry, from: 0)
         deferPreloadUntilTick = false
+        updateTickLoop()
     }
 
     // MARK: - Outgoing deck
@@ -327,6 +334,7 @@ extension DabMixPlayer {
             checkCrossfadeStart()
             checkGaplessHandoffStart()
         }
+        updateTickLoop()
     }
 
     /// Schedules a frame-exact fallback start for tracks that cannot crossfade
@@ -840,6 +848,7 @@ extension DabMixPlayer {
         if startPreload {
             startPreloadIfNeeded()
         }
+        updateTickLoop()
     }
 
     func finishRateRecoveryIfNeeded() {
@@ -856,6 +865,7 @@ extension DabMixPlayer {
            !diagnostics.restoredToUnity {
             transitionDiagnostics = diagnostics.updating(restoredToUnity: true)
         }
+        updateTickLoop()
     }
 
     func cancelRateRecovery() {
@@ -869,9 +879,41 @@ extension DabMixPlayer {
            !diagnostics.restoredToUnity {
             transitionDiagnostics = diagnostics.updating(restoredToUnity: true)
         }
+        updateTickLoop()
     }
 
     // MARK: - Timer
+
+    /// Whether the live 20 ms tick task currently exists. Internal seam for
+    /// tests; always `false` with `manualTicking`.
+    var isTickLoopRunning: Bool {
+        tickTask != nil
+    }
+
+    /// The tick loop is only needed while playback is non-quiescent or a timed
+    /// transition/rate-recovery is in flight. A steady paused player with no
+    /// pending timed work has no repeating main-actor wakeups.
+    private var needsTickLoop: Bool {
+        if transition != nil || rateRecovery != nil {
+            return true
+        }
+        switch state {
+        case .playing, .buffering, .loading:
+            return true
+        case .idle, .paused, .stopped, .failed:
+            return false
+        }
+    }
+
+    /// Single source of truth for starting/cancelling the live tick task.
+    func updateTickLoop() {
+        guard !manualTicking else { return }
+        if needsTickLoop {
+            startTickLoop()
+        } else {
+            stopTickLoop()
+        }
+    }
 
     func startTickLoop() {
         guard !manualTicking, tickTask == nil else { return }

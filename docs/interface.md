@@ -390,7 +390,13 @@ affecting playback.
   `resume()` resumes both. Gain envelopes are retained across pause/resume. If
   a gapless handoff start was pre-scheduled, `pause()` cancels that preload
   (the staged upcoming entry is retained and re-preloaded when playback
-  resumes).
+  resumes). While paused with no active transition and no pending
+  post-transition rate recovery, the 20 ms scheduling tick task is cancelled
+  (no repeating main-actor wakeups). If paused mid-crossfade or mid-rate
+  recovery, ticking stays active until the fade/recovery settles and its
+  events/diagnostics reconcile, then stops if still paused; `resume()` and any
+  other path that returns to playing/buffering/loading or starts timed work
+  restarts the tick task.
 - `seek(to:)` is a no-op when there is no active deck, the deck is not
   seekable, duration is not positive, or the requested time is non-finite. If a
   transition is active, it is cancelled first (`transitionEnded(... completed:
@@ -637,7 +643,9 @@ public actor TrackAnalyzer {
 - The 20 ms main-actor tick task is not an audio gain path. It only starts
   preload, installs the transition schedule/envelopes ahead of the boundary,
   notices completion at the shared bus frame, and is cancelled on stop/end/
-  deinit.
+  deinit as well as while quiescent paused (paused with no active transition
+  or pending rate recovery); it is restarted on resume or whenever playback,
+  transition, or recovery work needs it again.
 - Analysis in §7 is opt-in, off the main/audio threads, deterministic, cached
   locally by content key with the algorithm version, and cancellable; it never
   blocks playback start or runs on the render path.
@@ -1817,7 +1825,8 @@ public let rateRecoveryEndBusFrame: Int64?
   and envelopes clear as usual; the incoming deck keeps its recovery ramp
   active (the player does not reset scalar `playbackRate = 1` at that moment).
   The player records active recovery state through `recoveryEndBusFrame`; the
-  main-actor tick (still running while the incoming deck plays) detects
+  main-actor tick (still running while the incoming deck plays, and kept alive
+  across pause while the recovery has not yet settled) detects
   `bus.renderedFrames >= recoveryEndBusFrame`, commits `playbackRate = 1.0`
   (clearing the ramp; the ramp already holds `1.0` so no discontinuity), and
   updates diagnostics `restoredToUnity = true`. If the bus frame is already at
@@ -1854,7 +1863,9 @@ public let rateRecoveryEndBusFrame: Int64?
   - Pause/resume retains the ramp schedule/state; the ramp continues to use
     absolute shared-bus frames per DabPlayer (paused deck media freezes, shared
     bus frames may advance, so resume evaluates the ramp at the current bus
-    frame and recovery may settle while paused). Natural end after a fully
+    frame and recovery may settle while paused). Ticking stays active while a
+    paused transition/recovery is in flight until it settles and diagnostics
+    reconcile, then the tick task stops if still paused; natural end after a fully
     covered recovery occurs at rate `1.0` as usual; if actual media is shorter
     than planned (stale/incorrect duration), existing natural-end/failure
     handling applies.

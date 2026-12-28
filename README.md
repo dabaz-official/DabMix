@@ -18,7 +18,10 @@ for transitions between tracks on iOS and macOS.
 
 DabMix owns:
 
-- dual-deck scheduling and preloaded handoff between the current and next entry
+- dual-deck scheduling and preloaded handoff between the current and next entry,
+  with a main-actor scheduling tick loop that runs only while playing or timed
+  transition/rate-recovery work is in flight and is cancelled while quiescent
+  paused (restarted on resume or when new work needs it)
 - crossfade transitions with a variable duration in whole seconds
   (1–12, default 6) and loudness-smooth curves
 - track analysis: tempo/beat grid, key, energy, cue points, confidence, and
