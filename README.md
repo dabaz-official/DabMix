@@ -52,8 +52,8 @@ DabMix deliberately does not own:
 
 ## Dependency
 
-- `DabPlayer` pinned at `3e9bc7d973e0cede8f55d6f95dae0f51865312b1` in
-  `Package.swift` and `Package.resolved`
+- `DabPlayer` pinned at `59203ee8405980aa7e9d15374059069580d21471` (v1.9.2)
+  in `Package.swift` and `Package.resolved`
 
 ## Commands
 
