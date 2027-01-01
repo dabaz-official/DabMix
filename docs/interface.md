@@ -139,6 +139,10 @@ public enum DabMixPlayerEvent: Sendable, Equatable {
     case metadata([String: String])
     /// An upcoming entry's preload failed terminally while playback continued.
     case preloadFailed(entryID: String, error: PlayerError)
+    /// A silent active-entry preparation finished and is paused/ready.
+    case prepared(entryID: String)
+    /// A silent active-entry preparation failed before audible playback.
+    case prepareFailed(entryID: String?, error: PlayerError)
     case transitionBegan(
         fromEntryID: String,
         toEntryID: String,
@@ -200,6 +204,9 @@ public final class DabMixPlayer {
 
     public func play(_ entry: AudioEntry)
     public func play(_ entry: AudioEntry, from time: TimeInterval)
+    /// Silently prebuffers `entry` on the active deck at `time`; `resume()`
+    /// starts it immediately when ready (or queues start if still loading).
+    public func prepare(_ entry: AudioEntry, from time: TimeInterval = 0)
     public func replaceUpcoming(_ entries: [AudioEntry])
     public func replaceUpcoming(
         _ entries: [AudioEntry],
@@ -290,7 +297,18 @@ affecting playback.
   transitions as reported by the active deck.
 - `currentEntry` follows the active logical entry. During initial loading the
   `state` carries the loading entry ID; `currentEntry` is set when the deck
-  becomes playing (or when a transition/handoff begins).
+  becomes playing (or when a transition/handoff begins). For a prepared active
+  entry it is set when the deck reaches `.ready`, before `resume()`.
+- `prepare(_:from:)` resets the session like `play` but silently loads and
+  prebuffers the entry on deck 0 from `time` using `DabDeck.prepare(_:from:)`.
+  Loading reports `.loading`; when buffered the player moves to
+  `.paused(entryID:)`, sets `currentEntry`/timing/seekability, and emits
+  `.prepared(entryID:)` without `currentEntryChanged`. `resume()` during
+  loading queues start for readiness; once ready it starts from the prepared
+  position immediately without re-resolving or buffering. `seek(to:)` works
+  while prepared-ready and remains silent. A failure before audible playback
+  sets `.failed` and emits `.prepareFailed(entryID:error:)` without
+  `.stateChanged(.failed)`; the host may retry with `prepare` or `play`.
 - `replaceUpcoming(_:)` stages only the first entry behind the active one;
   passing an empty array clears the staged upcoming entry and any preload.
   The host owns queue policy and calls this whenever its next-entry choice
@@ -382,12 +400,16 @@ affecting playback.
 | Preload fails while current playback continues | Current playback is uninterrupted and `preloadFailed(entryID:error:)` is emitted once (the deck's duplicate failed state/event is not reported again). At the outgoing track's end, the upcoming entry is started fresh on the free deck without a crossfade; if that fresh start fails, the normal `.failed` state surfaces. Starting fresh after the end event can leave a short boundary gap. |
 | No staged upcoming entry when active entry ends | `queueEnded`, then `.stopped`, then `currentEntryChanged(entryID: nil)` are emitted. |
 | Active deck fails | State becomes `.failed(entryID:error:)`, any in-progress transition is ended with `completed: false`, and the tick loop stops. |
+| Active deck fails during `prepare` | State becomes `.failed(entryID:error:)`; `.prepareFailed(entryID:error:)` is emitted instead of `.stateChanged(.failed)`, and no playback-failure transition runs. |
 | Outgoing deck ends or fails during a transition | An outgoing natural end completes the transition; an outgoing failure ends the transition with `completed: false` while the incoming deck keeps playing. |
 
 ## 6. Transport and controls
 
 - `pause()` pauses the active deck and any outgoing deck currently fading.
-  `resume()` resumes both. Gain envelopes are retained across pause/resume. If
+  `resume()` resumes both; for an active deck loaded with `prepare(_:from:)`
+  it calls `start()` so `.ready`, `.paused`, or still-loading prepared decks
+  start (or queue start on readiness). Gain envelopes are retained across
+  pause/resume. If
   a gapless handoff start was pre-scheduled, `pause()` cancels that preload
   (the staged upcoming entry is retained and re-preloaded when playback
   resumes). While paused with no active transition and no pending

@@ -17,6 +17,14 @@ public enum DabMixPlayerEvent: Sendable, Equatable {
     /// continued. Current playback is unaffected; at the active entry's end
     /// DabMix may still attempt a fresh start on the free deck.
     case preloadFailed(entryID: String, error: PlayerError)
+    /// A silent active-entry preparation finished. The deck is buffered at
+    /// the prepared position in the `.paused` state; `resume()` makes it
+    /// audible immediately without resolving or buffering again.
+    case prepared(entryID: String)
+    /// A silent active-entry preparation failed before becoming audible.
+    /// No `.stateChanged(.failed)` is emitted for this case; the host may
+    /// retry by calling `prepare` or `play` again.
+    case prepareFailed(entryID: String?, error: PlayerError)
     /// A crossfade schedule was installed and its logical current entry is now
     /// the incoming one. Events are emitted when the schedule is installed;
     /// emission can precede the audible fade start by an internal scheduling
@@ -229,6 +237,9 @@ public final class DabMixPlayer {
     /// Preload starts are deferred until the next tick while a deck end event
     /// is unwinding, so the other deck is never reused reentrantly.
     var deferPreloadUntilTick = false
+    /// True while the active deck is silently preparing an entry for a later
+    /// `resume()`. Failures in this phase are reported as `.prepareFailed`.
+    var preparingActiveEntry = false
 
     struct PreloadState {
         enum Phase {
@@ -316,6 +327,32 @@ public final class DabMixPlayer {
         deck.setGainEnvelope(nil)
         startTickLoop()
         deck.play(entry, from: max(0, time))
+        updateTickLoop()
+    }
+
+    /// Silently loads and prebuffers `entry` as the active entry, starting
+    /// buffering at `time`, without producing audible output. Once buffered,
+    /// the player reports `.prepared(entryID:)` and moves to
+    /// `.paused(entryID:)`; `resume()` then starts playback from the prepared
+    /// position immediately. Calling `resume()` before the buffer is ready
+    /// queues playback for when the startup buffer fills.
+    ///
+    /// This resets any active session, transition, preload, or staged
+    /// upcoming entry, just like `play`. Negative or non-finite start times
+    /// prepare from zero. A failure before audible playback emits
+    /// `.prepareFailed(entryID:error:)` without `.stateChanged(.failed)`.
+    public func prepare(_ entry: AudioEntry, from time: TimeInterval = 0) {
+        resetSession(clearUpcoming: true)
+        activeDeckIndex = 0
+        preparingActiveEntry = true
+        let deck = decks[0]
+        deck.gain = 1
+        deck.setGainEnvelope(nil)
+        deck.playbackRate = 1
+        deck.clearPlaybackRateRamp()
+        deck.clearFilterPoints()
+        let start = time.isFinite ? max(0, time) : 0
+        deck.prepare(entry, from: start)
         updateTickLoop()
     }
 
@@ -445,13 +482,22 @@ public final class DabMixPlayer {
     }
 
     /// Resumes the active deck and any outgoing deck fading beneath it and
-    /// restarts the scheduling tick loop.
+    /// restarts the scheduling tick loop. For an entry loaded with `prepare`,
+    /// this starts the ready or still-loading deck: if the startup buffer is
+    /// not ready yet, playback begins as soon as it fills.
     public func resume() {
         guard let activeIndex = activeDeckIndex else { return }
         if let transition {
             decks[transition.outgoingDeckIndex].resume()
         }
-        decks[activeIndex].resume()
+        switch decks[activeIndex].state {
+        case .paused:
+            decks[activeIndex].resume()
+        case .loading, .buffering, .ready:
+            decks[activeIndex].start()
+        default:
+            break
+        }
         updateTickLoop()
     }
 
@@ -545,6 +591,7 @@ public final class DabMixPlayer {
         rateRecovery = nil
         transitionDiagnostics = nil
         preload = nil
+        preparingActiveEntry = false
         announcedEntryID = nil
         if clearUpcoming {
             pendingUpcoming = nil

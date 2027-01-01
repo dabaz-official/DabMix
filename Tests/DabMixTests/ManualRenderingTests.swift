@@ -287,13 +287,16 @@ private final class OfflineDeck: DabMixDeck {
         filterPoints = []
     }
 
-    func prepare(_ entry: AudioEntry) {
+    func prepare(_ entry: AudioEntry, from time: TimeInterval) {
         guard let clip = bus.clip(for: entry) else { return }
         render.samples = clip.samples
         render.envelope = nil
         render.resetPlayback()
         filterPoints = []
         playbackRateRamp = nil
+        let startTime = time.isFinite ? max(0, time) : 0
+        let startFrame = Int64((startTime * bus.sampleRate).rounded())
+        render.framePosition = min(max(startFrame, 0), Int64(max(0, clip.samples.count - 1)))
         currentEntry = entry
         duration = clip.duration
         isSeekable = clip.isSeekable
@@ -305,6 +308,18 @@ private final class OfflineDeck: DabMixDeck {
             state = .ready(entryID: entry.id)
         }
         emit(.stateChanged(state))
+    }
+
+    func start() {
+        guard let entry = currentEntry else { return }
+        switch state {
+        case .ready, .paused:
+            render.paused = false
+            state = .playing(entryID: entry.id)
+            emit(.stateChanged(state))
+        default:
+            break
+        }
     }
 
     func play(_ entry: AudioEntry, from time: TimeInterval) {

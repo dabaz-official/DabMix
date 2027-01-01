@@ -9,8 +9,9 @@ for transitions between tracks on iOS and macOS.
 > with per-deck pitch-preserving rate), optional PCM-reader analysis input,
 > bounded-memory streaming analysis, transition-rate diagnostics, DabPlayer
 > 1.6.0 full-entry prefetched reader reuse/source preflight, Milestone 4B
-> low-pass filter-sweep crossfades, and Milestone 4C opt-in gradual
-> post-transition rate recovery are implemented. Other smart DSP remains
+> low-pass filter-sweep crossfades, Milestone 4C opt-in gradual
+> post-transition rate recovery, and silent active-entry preparation for
+> host-side restore/prebuffer flows are implemented. Other smart DSP remains
 > future work. See [`docs/interface.md`](docs/interface.md) for the public
 > contract.
 
@@ -22,6 +23,8 @@ DabMix owns:
   with a main-actor scheduling tick loop that runs only while playing or timed
   transition/rate-recovery work is in flight and is cancelled while quiescent
   paused (restarted on resume or when new work needs it)
+- silent active-entry preparation (`prepare(_:from:)` + `resume()` for
+  restoring/prebuffering the current track before the user presses play)
 - crossfade transitions with a variable duration in whole seconds
   (1–12, default 6) and loudness-smooth curves
 - track analysis: tempo/beat grid, key, energy, cue points, confidence, and
@@ -98,5 +101,7 @@ DABMIX_REALTIME_ITERATIONS=3 ./Scripts/macos-realtime-validate.sh
   — architecture decision for Milestone 4B filter-sweep planning and per-deck filter automation
 - [`docs/adr/0009-gradual-rate-recovery.md`](docs/adr/0009-gradual-rate-recovery.md)
   — architecture decision for Milestone 4C gradual post-transition rate recovery
+- [`docs/adr/0011-active-entry-prepare.md`](docs/adr/0011-active-entry-prepare.md)
+  — architecture decision for silent active-entry preparation and resume
 - [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
   recorded hardware validation results and limits

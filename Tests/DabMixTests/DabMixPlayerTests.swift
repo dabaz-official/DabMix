@@ -27,27 +27,32 @@ private final class FakeDeck: DabMixDeck {
     private(set) var filterPoints: [DeckFilterPoint] = []
 
     private(set) var preparedEntries: [AudioEntry] = []
+    private(set) var preparedStartTimes: [TimeInterval] = []
     private(set) var playedEntries: [AudioEntry] = []
     private(set) var startBusFrames: [Int64] = []
     private(set) var pauseCount = 0
     private(set) var resumeCount = 0
+    private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var unloadCount = 0
     private(set) var seekTimes: [TimeInterval] = []
+    private var startsOnReady = false
 
     init(sampleRate: Double) {
         self.sampleRate = sampleRate
     }
 
-    func prepare(_ entry: AudioEntry) {
+    func prepare(_ entry: AudioEntry, from time: TimeInterval) {
         preparedEntries.append(entry)
+        preparedStartTimes.append(time)
         currentEntry = entry
-        renderedFrame = 0
-        currentTime = 0
+        currentTime = max(0, time)
+        renderedFrame = Int64((currentTime * sampleRate).rounded())
         duration = 0
         gainEnvelope = nil
         filterPoints = []
         playbackRateRamp = nil
+        startsOnReady = false
         state = .loading(entryID: entry.id)
         emit(.currentEntryChanged(entryID: entry.id))
         emit(.stateChanged(state))
@@ -62,6 +67,7 @@ private final class FakeDeck: DabMixDeck {
         gainEnvelope = nil
         filterPoints = []
         playbackRateRamp = nil
+        startsOnReady = false
         state = .loading(entryID: entry.id)
         emit(.currentEntryChanged(entryID: entry.id))
         emit(.stateChanged(state))
@@ -70,10 +76,14 @@ private final class FakeDeck: DabMixDeck {
     func completeReady(duration: TimeInterval) {
         guard let entry = currentEntry else { return }
         self.duration = duration
-        renderedFrame = 0
-        currentTime = 0
-        state = .ready(entryID: entry.id)
-        emit(.stateChanged(state))
+        if startsOnReady {
+            startsOnReady = false
+            state = .playing(entryID: entry.id)
+            emit(.stateChanged(state))
+        } else {
+            state = .ready(entryID: entry.id)
+            emit(.stateChanged(state))
+        }
     }
 
     func completeStartup(duration: TimeInterval) {
@@ -81,6 +91,20 @@ private final class FakeDeck: DabMixDeck {
         self.duration = duration
         state = .playing(entryID: entry.id)
         emit(.stateChanged(state))
+    }
+
+    func start() {
+        startCount += 1
+        guard let entry = currentEntry else { return }
+        switch state {
+        case .loading, .buffering:
+            startsOnReady = true
+        case .ready, .paused:
+            state = .playing(entryID: entry.id)
+            emit(.stateChanged(state))
+        default:
+            break
+        }
     }
 
     func start(atBusFrame frame: Int64) {
@@ -480,6 +504,104 @@ final class DabMixPlayerTests: XCTestCase {
         XCTAssertTrue(deckB.playedEntries.isEmpty)
         XCTAssertEqual(context.player.currentEntry?.id, "a")
         XCTAssertEqual(context.delegate.events.count, eventsBeforePreload)
+    }
+
+    // MARK: - Active preparation
+
+    func testPreparePrewarmsActiveEntrySilentlyAndResumeStartsAtPosition() {
+        let context = makePlayer()
+        let deck = context.bus.decks[0]
+        let entry = makeEntry("a")
+
+        context.player.prepare(entry, from: 12.5)
+        XCTAssertEqual(deck.preparedEntries.map(\.id), ["a"])
+        XCTAssertEqual(deck.preparedStartTimes, [12.5])
+        XCTAssertTrue(deck.playedEntries.isEmpty)
+        XCTAssertEqual(deck.currentTime, 12.5)
+        XCTAssertEqual(deck.renderedFrame, 12_500)
+        XCTAssertEqual(context.player.state, .loading(entryID: "a"))
+        XCTAssertEqual(deck.startCount, 0)
+        XCTAssertTrue(deck.startBusFrames.isEmpty)
+
+        deck.completeReady(duration: 30)
+        XCTAssertEqual(context.player.state, .paused(entryID: "a"))
+        XCTAssertEqual(context.player.currentEntry?.id, "a")
+        XCTAssertEqual(context.player.currentTime, 12.5)
+        XCTAssertEqual(context.player.duration, 30)
+        XCTAssertTrue(context.player.isSeekable)
+        XCTAssertEqual(deck.startCount, 0)
+        XCTAssertTrue(context.delegate.events.contains(.prepared(entryID: "a")))
+        XCTAssertTrue(context.delegate.events.contains(.stateChanged(.paused(entryID: "a"))))
+        XCTAssertFalse(context.delegate.events.contains(.currentEntryChanged(entryID: "a")))
+
+        let eventsBeforeResume = context.delegate.events.count
+        context.player.resume()
+        XCTAssertEqual(deck.startCount, 1)
+        XCTAssertEqual(deck.state, .playing(entryID: "a"))
+        XCTAssertEqual(context.player.state, .playing(entryID: "a"))
+        XCTAssertEqual(deck.renderedFrame, 12_500)
+        XCTAssertTrue(
+            context.delegate.events[eventsBeforeResume...]
+                .contains(.currentEntryChanged(entryID: "a"))
+        )
+    }
+
+    func testResumeBeforePreparedBufferReadyStartsOnReadiness() {
+        let context = makePlayer()
+        let deck = context.bus.decks[0]
+        let entry = makeEntry("a")
+
+        context.player.prepare(entry, from: 4)
+        XCTAssertEqual(context.player.state, .loading(entryID: "a"))
+
+        context.player.resume()
+        XCTAssertEqual(deck.startCount, 1)
+        XCTAssertEqual(deck.state, .loading(entryID: "a"))
+
+        deck.completeReady(duration: 20)
+        XCTAssertEqual(deck.state, .playing(entryID: "a"))
+        XCTAssertEqual(context.player.state, .playing(entryID: "a"))
+        XCTAssertEqual(deck.currentTime, 4)
+        XCTAssertFalse(context.delegate.events.contains(.prepared(entryID: "a")))
+        XCTAssertTrue(context.delegate.events.contains(.currentEntryChanged(entryID: "a")))
+    }
+
+    func testPrepareFailureReportsPrepareFailedWithoutPlaybackFailureState() {
+        let context = makePlayer()
+        let deck = context.bus.decks[0]
+        let entry = makeEntry("a")
+        let error = PlayerError(code: .network, message: "offline")
+
+        context.player.prepare(entry, from: 0)
+        deck.fail(error)
+
+        XCTAssertEqual(context.player.state, .failed(entryID: "a", error: error))
+        XCTAssertTrue(
+            context.delegate.events.contains(.prepareFailed(entryID: "a", error: error))
+        )
+        XCTAssertFalse(
+            context.delegate.events.contains(.stateChanged(.failed(entryID: "a", error: error)))
+        )
+    }
+
+    func testSeekWhilePreparedReadyKeepsPositionForResume() {
+        let context = makePlayer()
+        let deck = context.bus.decks[0]
+        let entry = makeEntry("a")
+
+        context.player.prepare(entry, from: 0)
+        deck.completeReady(duration: 30)
+        context.player.seek(to: 20)
+
+        XCTAssertEqual(deck.seekTimes, [20])
+        XCTAssertEqual(context.player.currentTime, 20)
+        XCTAssertEqual(context.player.state, .paused(entryID: "a"))
+        XCTAssertEqual(context.delegate.events.filter { $0 == .prepared(entryID: "a") }.count, 1)
+
+        context.player.resume()
+        XCTAssertEqual(deck.state, .playing(entryID: "a"))
+        XCTAssertEqual(deck.currentTime, 20)
+        XCTAssertEqual(context.player.state, .playing(entryID: "a"))
     }
 
     // MARK: - Crossfade

@@ -61,8 +61,21 @@ extension DabMixPlayer {
 
     private func handleActiveState(_ newState: DeckState, at index: Int) {
         switch newState {
-        case .idle, .ready:
+        case .idle:
             break
+        case .ready(let entryID):
+            guard preparingActiveEntry else { break }
+            preparingActiveEntry = false
+            let deck = decks[index]
+            currentEntry = deck.currentEntry
+            currentTime = deck.currentTime
+            duration = deck.duration
+            bufferedTime = deck.bufferedTime
+            isSeekable = deck.isSeekable
+            state = .paused(entryID: entryID)
+            updateTickLoop()
+            emit(.stateChanged(state))
+            emit(.prepared(entryID: entryID))
         case .loading(let entryID):
             state = .loading(entryID: entryID)
             emit(.stateChanged(state))
@@ -72,6 +85,7 @@ extension DabMixPlayer {
             emit(.stateChanged(state))
             updateTickLoop()
         case .playing(let entryID):
+            preparingActiveEntry = false
             if announcedEntryID != entryID {
                 announcedEntryID = entryID
                 currentEntry = decks[index].currentEntry
@@ -93,6 +107,20 @@ extension DabMixPlayer {
             // The explicit `.ended` deck event follows and runs handoff/end.
             break
         case .failed(let entryID, let error):
+            if preparingActiveEntry {
+                preparingActiveEntry = false
+                state = .failed(entryID: entryID, error: error)
+                if transition != nil {
+                    finishTransition(completed: false, startPreload: false)
+                }
+                cancelRateRecovery()
+                if preload?.scheduledStartBusFrame != nil {
+                    clearPreload()
+                }
+                updateTickLoop()
+                emit(.prepareFailed(entryID: entryID, error: error))
+                return
+            }
             state = .failed(entryID: entryID, error: error)
             if transition != nil {
                 finishTransition(completed: false, startPreload: false)
@@ -280,7 +308,7 @@ extension DabMixPlayer {
         guard transition == nil, let activeIndex = activeDeckIndex else { return }
 
         switch decks[activeIndex].state {
-        case .playing, .buffering, .paused:
+        case .playing, .buffering, .paused, .ready:
             break
         default:
             return

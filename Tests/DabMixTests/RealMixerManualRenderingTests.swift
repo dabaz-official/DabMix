@@ -434,6 +434,61 @@ final class RealMixerManualRenderingTests: XCTestCase {
         XCTAssertTrue(context.bus.mixer.decks[1].playbackRateRamp == nil)
     }
 
+    func testRealMixerPreparedActiveEntryIsSilentUntilResumeAndReusesBuffer() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = try writeFLAC(
+            named: "prepared.flac",
+            amplitude: 0.5,
+            duration: 2.0,
+            in: directory
+        )
+        let resolver = CountingResolver(url: url)
+        let entry = AudioEntry(id: "a", resolver: { reason in
+            try await resolver.resolve(reason)
+        })
+        let context = makeContext(crossfadeSeconds: 6)
+        let player = context.player
+        let bus = context.bus
+
+        player.prepare(entry, from: 1.0)
+        let prepared = await waitUntil {
+            player.state == .paused(entryID: "a")
+                && context.recorder.count(of: .prepared(entryID: "a")) == 1
+        }
+        XCTAssertTrue(prepared)
+        XCTAssertEqual(player.currentEntry?.id, "a")
+        XCTAssertEqual(player.currentTime, 1.0, accuracy: 0.02)
+        let callsAfterPrepare = await resolver.callCount
+        XCTAssertEqual(callsAfterPrepare, 1)
+        XCTAssertEqual(context.recorder.count(of: .currentEntryChanged(entryID: "a")), 0)
+
+        let silent = try render(
+            player: player,
+            bus: bus,
+            totalFrames: 800,
+            chunk: 160
+        )
+        XCTAssertTrue(silent.left.allSatisfy { abs($0) < 1e-5 })
+        XCTAssertTrue(silent.right.allSatisfy { abs($0) < 1e-5 })
+
+        player.resume()
+        let playing = await waitUntil {
+            player.state == .playing(entryID: "a")
+        }
+        XCTAssertTrue(playing)
+        let audible = try render(
+            player: player,
+            bus: bus,
+            totalFrames: 1_600,
+            chunk: 160
+        )
+        let callsAfterResume = await resolver.callCount
+        XCTAssertEqual(callsAfterResume, 1)
+        XCTAssertGreaterThan(rms(audible.left, range: 160..<1_600), 0.05)
+        XCTAssertEqual(context.recorder.count(of: .currentEntryChanged(entryID: "a")), 1)
+    }
+
     func testRealMixerCrossfadeMatchesEqualPowerAndHandsOffExactly() async throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

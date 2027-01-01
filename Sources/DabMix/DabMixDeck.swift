@@ -19,8 +19,9 @@ protocol DabMixDeck: AnyObject {
     var playbackRateRamp: DeckPlaybackRateRamp? { get }
     var filterPoints: [DeckFilterPoint] { get }
 
-    func prepare(_ entry: AudioEntry)
+    func prepare(_ entry: AudioEntry, from time: TimeInterval)
     func play(_ entry: AudioEntry, from time: TimeInterval)
+    func start()
     func start(atBusFrame frame: Int64)
     func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64)
     func setPlaybackRateRamp(_ ramp: DeckPlaybackRateRamp)
@@ -39,6 +40,12 @@ protocol DabMixDeck: AnyObject {
 @MainActor
 protocol DabMixDeckDelegate: AnyObject {
     func deck(_ deck: any DabMixDeck, didEmit event: DeckEvent)
+}
+
+extension DabMixDeck {
+    func prepare(_ entry: AudioEntry) {
+        prepare(entry, from: 0)
+    }
 }
 
 /// Shared mixer/bus surface, satisfied by `DabMixerBus` in production and by a
@@ -177,12 +184,16 @@ final class DabMixerDeck: DabMixDeck {
         deck.filterPoints
     }
 
-    func prepare(_ entry: AudioEntry) {
-        deck.prepare(entry)
+    func prepare(_ entry: AudioEntry, from time: TimeInterval) {
+        deck.prepare(entry, from: time)
     }
 
     func play(_ entry: AudioEntry, from time: TimeInterval) {
         deck.play(entry, from: time)
+    }
+
+    func start() {
+        deck.start()
     }
 
     func start(atBusFrame frame: Int64) {
