@@ -155,6 +155,13 @@ public final class DabMixPlayer {
     /// Whether the logical current deck can seek.
     public internal(set) var isSeekable = false
 
+    /// Counters and timing for the most recent fast byte-range seek on the
+    /// active deck; nil before a fast seek or when the seek fell back.
+    public var lastSeekDiagnostics: SeekDiagnostics? {
+        guard let activeIndex = activeDeckIndex else { return nil }
+        return decks[activeIndex].lastSeekDiagnostics
+    }
+
     /// Whether a crossfade transition is currently active.
     public var isCrossfading: Bool { transition != nil }
 

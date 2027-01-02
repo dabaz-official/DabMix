@@ -14,6 +14,7 @@ private final class FakeDeck: DabMixDeck {
     var duration: TimeInterval = 0
     var bufferedTime: TimeInterval?
     var isSeekable = true
+    var lastSeekDiagnostics: SeekDiagnostics?
     var gain: Float = 1
     var gainEnvelope: DeckGainEnvelope?
     var playbackRate: Float = 1 {

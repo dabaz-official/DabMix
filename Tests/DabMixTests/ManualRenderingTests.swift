@@ -228,6 +228,7 @@ private final class OfflineDeck: DabMixDeck {
     var duration: TimeInterval = 0
     var bufferedTime: TimeInterval?
     var isSeekable = true
+    var lastSeekDiagnostics: SeekDiagnostics?
 
     init(index: Int, bus: OfflineMixBus, render: OfflineDeckRenderState) {
         self.index = index

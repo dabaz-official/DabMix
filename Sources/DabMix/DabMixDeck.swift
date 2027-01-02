@@ -13,6 +13,7 @@ protocol DabMixDeck: AnyObject {
     var duration: TimeInterval { get }
     var bufferedTime: TimeInterval? { get }
     var isSeekable: Bool { get }
+    var lastSeekDiagnostics: SeekDiagnostics? { get }
     var gain: Float { get set }
     var playbackRate: Float { get set }
     var playbackRateSteps: [DeckPlaybackRatePoint] { get }
@@ -161,6 +162,7 @@ final class DabMixerDeck: DabMixDeck {
     var duration: TimeInterval { deck.duration }
     var bufferedTime: TimeInterval? { deck.bufferedTime }
     var isSeekable: Bool { deck.isSeekable }
+    var lastSeekDiagnostics: SeekDiagnostics? { deck.lastSeekDiagnostics }
 
     var gain: Float {
         get { deck.gain }
